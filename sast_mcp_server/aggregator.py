@@ -1,0 +1,118 @@
+"""Multi-scanner aggregation — run all installed scanners in parallel."""
+
+import asyncio
+import logging
+
+from sast_mcp_server.models import SEVERITY_ORDER, Finding
+from sast_mcp_server.scanners.factory import ScannerFactory
+
+logger = logging.getLogger(__name__)
+
+
+async def run_all_scanners(
+    target_path: str,
+    min_severity: str = "MEDIUM",
+    min_confidence: str = "LOW",
+    modified_files: set[str] | None = None,
+    timeout: int = 300,
+) -> tuple[list[Finding], list[str], list[str]]:
+    """Run all installed scanners concurrently and return deduplicated findings.
+
+    Args:
+        target_path: The path to scan.
+        min_severity: Minimum severity threshold.
+        min_confidence: Minimum confidence threshold.
+        modified_files: If set, only include findings in these files.
+        timeout: Subprocess timeout per scanner.
+
+    Returns:
+        Tuple of:
+        - Deduplicated list of findings, sorted by severity (CRITICAL first).
+        - List of scanner names that were run successfully.
+        - List of scanner names that were skipped (not installed or errored).
+    """
+    all_scanner_names = ScannerFactory.list_scanners()
+
+    # Check which scanners are available
+    available: list[tuple[str, object]] = []
+    skipped: list[str] = []
+
+    for name in all_scanner_names:
+        scanner = ScannerFactory.get_scanner(name)
+        try:
+            await scanner.check_dependency()
+            available.append((name, scanner))
+        except RuntimeError as e:
+            logger.info("Skipping %s (not installed): %s", name, e)
+            skipped.append(name)
+
+    if not available:
+        return [], [], skipped
+
+    # Run all available scanners concurrently
+    async def _run_scanner(name: str, scanner) -> tuple[str, list[Finding] | Exception]:
+        try:
+            findings = await scanner.scan(
+                target_path,
+                min_severity=min_severity,
+                min_confidence=min_confidence,
+                modified_files=modified_files,
+                timeout=timeout,
+            )
+            return (name, findings)
+        except Exception as e:
+            logger.warning("Scanner %s failed: %s", name, e)
+            return (name, e)
+
+    tasks = [_run_scanner(name, scanner) for name, scanner in available]
+    results = await asyncio.gather(*tasks)
+
+    # Collect findings and track successes/failures
+    all_findings: list[Finding] = []
+    used_scanners: list[str] = []
+
+    for name, result in results:
+        if isinstance(result, Exception):
+            logger.warning("Scanner %s returned error: %s", name, result)
+            skipped.append(name)
+        else:
+            used_scanners.append(name)
+            all_findings.extend(result)
+
+    # Deduplicate by finding_hash, keeping the highest severity
+    deduped = _deduplicate_findings(all_findings)
+
+    # Sort by severity (CRITICAL first)
+    deduped.sort(
+        key=lambda f: SEVERITY_ORDER.get(f.severity, 0),
+        reverse=True,
+    )
+
+    return deduped, used_scanners, skipped
+
+
+def _deduplicate_findings(findings: list[Finding]) -> list[Finding]:
+    """Deduplicate findings by finding_hash, keeping the highest severity.
+
+    When the same vulnerability is found by multiple scanners, we keep the
+    finding with the highest severity level. If equal severity, we prefer
+    the finding with more context (e.g., data flow traces).
+    """
+    seen: dict[str, Finding] = {}
+
+    for finding in findings:
+        existing = seen.get(finding.finding_hash)
+        if existing is None:
+            seen[finding.finding_hash] = finding
+        else:
+            # Keep the one with higher severity
+            existing_order = SEVERITY_ORDER.get(existing.severity, 0)
+            new_order = SEVERITY_ORDER.get(finding.severity, 0)
+
+            if new_order > existing_order:
+                seen[finding.finding_hash] = finding
+            elif new_order == existing_order and finding.data_flow and not existing.data_flow:
+                # Prefer findings with data flow traces
+                seen[finding.finding_hash] = finding
+
+    return list(seen.values())
