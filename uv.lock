@@ -1674,7 +1674,7 @@ wheels = [
 
 [[package]]
 name = "sast-mcp-server"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
@@ -1685,10 +1685,14 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "mypy" },
+    { name = "pyjwt" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
     { name = "tree-sitter-typescript" },
+]
+auth = [
+    { name = "pyjwt" },
 ]
 dev = [
     { name = "mypy" },
@@ -1704,15 +1708,16 @@ typescript = [
 requires-dist = [
     { name = "fastmcp", specifier = ">=2.0.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0" },
+    { name = "pyjwt", marker = "extra == 'auth'", specifier = ">=2.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4.0" },
-    { name = "sast-mcp-server", extras = ["typescript", "dev"], marker = "extra == 'all'" },
+    { name = "sast-mcp-server", extras = ["typescript", "dev", "auth"], marker = "extra == 'all'" },
     { name = "tree-sitter", specifier = ">=0.21.0" },
     { name = "tree-sitter-javascript", specifier = ">=0.21.0" },
     { name = "tree-sitter-typescript", marker = "extra == 'typescript'", specifier = ">=0.21.0" },
 ]
-provides-extras = ["typescript", "dev", "all"]
+provides-extras = ["typescript", "dev", "auth", "all"]
 
 [[package]]
 name = "secretstorage"

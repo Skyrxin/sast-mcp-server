@@ -215,17 +215,51 @@ Compatible with: GitHub Code Scanning, GitLab SAST, Azure DevOps, VS Code SARIF 
 
 ---
 
-## Remote Deployment (SSE)
+### Remote Deployment (Streamable HTTP)
 
-Run the server over HTTP/SSE for remote agent access:
+For remote or cloud-hosted deployments, the 2026 MCP standard uses **Streamable HTTP**.
+
+You can secure the server with **JWT Bearer Authentication** by setting a secret. Alternatively, for backward compatibility, you can use a static API key.
 
 ```bash
-# Start SSE server on port 8080
-sast-mcp-server --transport sse --port 8080
+# Set JWT secret for secure authentication
+export SAST_MCP_JWT_SECRET="your_hmac_sha256_secret"
 
-# With API key authentication (recommended for production)
-SAST_MCP_API_KEY=your-secret-key sast-mcp-server --transport sse --port 8080
+# Or use the legacy API key method
+export SAST_MCP_API_KEY="your_secure_api_key_here"
+
+# Start the server with streamable-http transport
+uv run sast-mcp-server --transport streamable-http --port 8080 --host 0.0.0.0
 ```
+
+> **Note**: The old `sse` transport is deprecated. Please migrate to `streamable-http`.
+
+## Features
+
+### 1. Unified Vulnerability Scanning
+Run any of the installed scanners individually (`scan_vulnerabilities(scanner_name="bandit")`) or run **all of them at once** using `scan_all`.
+
+### 2. Baseline & Trend Tracking
+Save a scan as a named baseline and compare future scans against it to track new vulnerabilities, fixed issues, and severity trends over time.
+- `save_baseline(target_path=".", tag="main")`
+- `compare_baseline(target_path=".", tag="main")`
+
+### 3. CI/CD Integration
+Export scan results to SARIF format (`export_sarif`) to integrate with GitHub Code Scanning, GitLab SAST, or any other SARIF-compatible platform.
+
+### 4. MCP Prompts (Security Workflows)
+Pre-built security workflows that guide AI agents:
+- `security_review`: Full codebase assessment
+- `fix_vulnerability`: Focused remediation advisor
+- `pr_security_check`: Scan only git diffs and enforce a severity gate
+- `compliance_report`: Generate an OWASP Top 10 or PCI-DSS report
+
+### 5. MCP Resources (Security Dashboards)
+Read-only contextual data for AI agents without running a full scan:
+- `sast://dashboard/{path}`: Security posture dashboard
+- `sast://config`: Server configuration and status
+- `sast://scanners`: Available scanners and languages
+- `sast://cache/{path}/latest`: Latest scan results metadata
 
 ### Docker
 

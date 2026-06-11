@@ -1,0 +1,352 @@
+"""Scan result caching and baseline comparison.
+
+Stores scan results in `.sast-mcp-cache/` within the target project directory.
+Supports named baselines (tags) for trend analysis and regression detection.
+"""
+
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from glob import glob
+
+from sast_mcp_server.models import Finding, SeverityLevel
+
+logger = logging.getLogger(__name__)
+
+# Default cache TTL: 24 hours
+DEFAULT_CACHE_TTL = int(os.environ.get("SAST_MCP_CACHE_TTL", "86400"))
+
+CACHE_DIR_NAME = ".sast-mcp-cache"
+
+
+@dataclass
+class CachedScanMeta:
+    """Lightweight metadata about a cached scan (no findings loaded)."""
+
+    cache_id: str
+    scanner: str
+    timestamp: str
+    tag: str | None
+    target_path: str
+    finding_count: int
+    min_severity: str
+    duration_ms: int
+
+
+@dataclass
+class CachedScan:
+    """A full cached scan result with findings."""
+
+    cache_id: str
+    scanner: str
+    timestamp: str
+    tag: str | None
+    target_path: str
+    finding_count: int
+    min_severity: str
+    duration_ms: int
+    findings: list[Finding]
+
+
+@dataclass
+class ScanDiff:
+    """Difference between a baseline scan and the current scan."""
+
+    new_findings: list[Finding] = field(default_factory=list)
+    fixed_findings: list[Finding] = field(default_factory=list)
+    unchanged_findings: list[Finding] = field(default_factory=list)
+    baseline_total: int = 0
+    current_total: int = 0
+    severity_trend: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+class ScanCache:
+    """Manages cached scan results for a target project.
+
+    Storage layout:
+        <target_path>/.sast-mcp-cache/
+            <scanner>_<timestamp>.json       # Timestamped scan
+            <scanner>_tag_<tagname>.json      # Named baseline
+    """
+
+    def __init__(self, target_path: str):
+        self.target_path = os.path.abspath(target_path)
+        self.cache_dir = os.path.join(self.target_path, CACHE_DIR_NAME)
+
+    def _ensure_dir(self) -> None:
+        """Create the cache directory if it doesn't exist."""
+        os.makedirs(self.cache_dir, exist_ok=True)
+
+    def save_scan(
+        self,
+        scanner_name: str,
+        findings: list[Finding],
+        tag: str | None = None,
+        min_severity: str = "LOW",
+        duration_ms: int = 0,
+    ) -> str:
+        """Save scan results to cache.
+
+        Args:
+            scanner_name: The scanner that produced the findings.
+            findings: List of Finding objects to cache.
+            tag: Optional named tag (e.g., 'main', 'pre-release').
+            min_severity: The minimum severity filter used.
+            duration_ms: How long the scan took in milliseconds.
+
+        Returns:
+            The cache ID of the saved scan.
+        """
+        self._ensure_dir()
+
+        timestamp = datetime.now(timezone.utc).isoformat()
+        ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        cache_id = f"{scanner_name}_{ts_slug}"
+
+        scan_data = {
+            "cache_id": cache_id,
+            "scanner": scanner_name,
+            "timestamp": timestamp,
+            "tag": tag,
+            "target_path": self.target_path,
+            "finding_count": len(findings),
+            "min_severity": min_severity,
+            "duration_ms": duration_ms,
+            "findings": [f.to_dict() for f in findings],
+        }
+
+        # Always save timestamped file
+        ts_file = os.path.join(self.cache_dir, f"{cache_id}.json")
+        with open(ts_file, "w", encoding="utf-8") as f:
+            json.dump(scan_data, f, indent=2)
+        logger.info("Cached scan %s (%d findings)", cache_id, len(findings))
+
+        # If tagged, also save/overwrite the tag file
+        if tag:
+            tag_file = os.path.join(
+                self.cache_dir, f"{scanner_name}_tag_{tag}.json"
+            )
+            with open(tag_file, "w", encoding="utf-8") as f:
+                json.dump(scan_data, f, indent=2)
+            logger.info("Saved baseline tag '%s' for %s", tag, scanner_name)
+
+        return cache_id
+
+    def load_latest(self, scanner_name: str) -> CachedScan | None:
+        """Load the most recent cached scan for a scanner.
+
+        Args:
+            scanner_name: Scanner name to look up.
+
+        Returns:
+            CachedScan or None if no cached scan exists.
+        """
+        pattern = os.path.join(
+            self.cache_dir, f"{scanner_name}_2*.json"
+        )
+        files = sorted(glob(pattern), reverse=True)
+        if not files:
+            return None
+        return self._load_file(files[0])
+
+    def load_by_tag(self, scanner_name: str, tag: str) -> CachedScan | None:
+        """Load a named baseline scan.
+
+        Args:
+            scanner_name: Scanner name.
+            tag: The baseline tag name.
+
+        Returns:
+            CachedScan or None if no baseline with that tag exists.
+        """
+        tag_file = os.path.join(
+            self.cache_dir, f"{scanner_name}_tag_{tag}.json"
+        )
+        if not os.path.exists(tag_file):
+            return None
+        return self._load_file(tag_file)
+
+    def list_scans(
+        self, scanner_name: str | None = None
+    ) -> list[CachedScanMeta]:
+        """List all cached scans, optionally filtered by scanner.
+
+        Args:
+            scanner_name: If provided, only list scans from this scanner.
+
+        Returns:
+            List of CachedScanMeta objects, newest first.
+        """
+        if not os.path.exists(self.cache_dir):
+            return []
+
+        if scanner_name:
+            pattern = os.path.join(self.cache_dir, f"{scanner_name}_*.json")
+        else:
+            pattern = os.path.join(self.cache_dir, "*.json")
+
+        results: list[CachedScanMeta] = []
+        for filepath in sorted(glob(pattern), reverse=True):
+            try:
+                with open(filepath, encoding="utf-8") as f:
+                    data = json.load(f)
+                results.append(
+                    CachedScanMeta(
+                        cache_id=data.get("cache_id", ""),
+                        scanner=data.get("scanner", ""),
+                        timestamp=data.get("timestamp", ""),
+                        tag=data.get("tag"),
+                        target_path=data.get("target_path", ""),
+                        finding_count=data.get("finding_count", 0),
+                        min_severity=data.get("min_severity", "LOW"),
+                        duration_ms=data.get("duration_ms", 0),
+                    )
+                )
+            except (json.JSONDecodeError, OSError) as e:
+                logger.warning("Could not read cache file %s: %s", filepath, e)
+
+        return results
+
+    def compare(
+        self, baseline: CachedScan, current_findings: list[Finding]
+    ) -> ScanDiff:
+        """Compare current findings against a baseline scan.
+
+        Args:
+            baseline: The baseline CachedScan to compare against.
+            current_findings: Current list of findings.
+
+        Returns:
+            ScanDiff with new, fixed, and unchanged findings.
+        """
+        baseline_hashes = {f.finding_hash: f for f in baseline.findings}
+        current_hashes = {f.finding_hash: f for f in current_findings}
+
+        new_findings = [
+            f for h, f in current_hashes.items()
+            if h not in baseline_hashes
+        ]
+        fixed_findings = [
+            f for h, f in baseline_hashes.items()
+            if h not in current_hashes
+        ]
+        unchanged_findings = [
+            f for h, f in current_hashes.items()
+            if h in baseline_hashes
+        ]
+
+        # Compute severity trend
+        severity_trend: dict[str, dict[str, int]] = {}
+        for level in SeverityLevel:
+            baseline_count = sum(
+                1 for f in baseline.findings if f.severity == level
+            )
+            current_count = sum(
+                1 for f in current_findings if f.severity == level
+            )
+            severity_trend[level.value] = {
+                "baseline": baseline_count,
+                "current": current_count,
+                "delta": current_count - baseline_count,
+            }
+
+        return ScanDiff(
+            new_findings=new_findings,
+            fixed_findings=fixed_findings,
+            unchanged_findings=unchanged_findings,
+            baseline_total=len(baseline.findings),
+            current_total=len(current_findings),
+            severity_trend=severity_trend,
+        )
+
+    def cleanup_expired(self, ttl: int = DEFAULT_CACHE_TTL) -> int:
+        """Remove cached scans older than the TTL.
+
+        Args:
+            ttl: Time-to-live in seconds. Default from SAST_MCP_CACHE_TTL.
+
+        Returns:
+            Number of files removed.
+        """
+        if not os.path.exists(self.cache_dir):
+            return 0
+
+        now = time.time()
+        removed = 0
+        for filepath in glob(os.path.join(self.cache_dir, "*.json")):
+            # Don't remove tagged baselines
+            basename = os.path.basename(filepath)
+            if "_tag_" in basename:
+                continue
+
+            try:
+                mtime = os.path.getmtime(filepath)
+                if now - mtime > ttl:
+                    os.remove(filepath)
+                    removed += 1
+                    logger.debug("Removed expired cache: %s", basename)
+            except OSError as e:
+                logger.warning("Could not remove %s: %s", filepath, e)
+
+        if removed:
+            logger.info("Cleaned up %d expired cache files", removed)
+        return removed
+
+    def _load_file(self, filepath: str) -> CachedScan | None:
+        """Load a single cache file into a CachedScan object."""
+        try:
+            with open(filepath, encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("Could not load cache file %s: %s", filepath, e)
+            return None
+
+        findings = []
+        for fd in data.get("findings", []):
+            try:
+                findings.append(
+                    Finding(
+                        scanner=fd.get("scanner", ""),
+                        title=fd.get("title", ""),
+                        message=fd.get("message", ""),
+                        file=fd.get("file", ""),
+                        line_start=fd.get("line_start", 1),
+                        line_end=fd.get("line_end", 1),
+                        severity=SeverityLevel(
+                            fd.get("severity", "MEDIUM")
+                        ),
+                        confidence=_parse_confidence(
+                            fd.get("confidence", "MEDIUM")
+                        ),
+                        context=fd.get("context", ""),
+                        finding_hash=fd.get("finding_hash", ""),
+                        language=fd.get("language", ""),
+                    )
+                )
+            except (ValueError, KeyError) as e:
+                logger.warning("Skipping malformed cached finding: %s", e)
+
+        return CachedScan(
+            cache_id=data.get("cache_id", ""),
+            scanner=data.get("scanner", ""),
+            timestamp=data.get("timestamp", ""),
+            tag=data.get("tag"),
+            target_path=data.get("target_path", ""),
+            finding_count=data.get("finding_count", 0),
+            min_severity=data.get("min_severity", "LOW"),
+            duration_ms=data.get("duration_ms", 0),
+            findings=findings,
+        )
+
+
+def _parse_confidence(value: str):
+    """Parse a confidence string to enum, defaulting to MEDIUM."""
+    from sast_mcp_server.models import ConfidenceLevel
+
+    try:
+        return ConfidenceLevel(value.upper())
+    except (ValueError, AttributeError):
+        return ConfidenceLevel.MEDIUM

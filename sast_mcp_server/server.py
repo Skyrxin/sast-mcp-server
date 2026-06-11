@@ -4,8 +4,8 @@ Exposes SAST scanners (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov)
 as MCP tools that can be invoked by any MCP-compatible AI agent
 (Gemini CLI, Claude, OpenAI, Cursor, etc.).
 
-Supports both stdio (local) and SSE/HTTP (remote) transports.
-Optional API key authentication for remote deployments.
+Supports stdio (local), SSE (legacy), and streamable-http (production) transports.
+Optional JWT / API key authentication for remote deployments.
 """
 
 import argparse
@@ -13,14 +13,20 @@ import json
 import logging
 import os
 import sys
+import time
+import warnings
 
 from fastmcp import FastMCP
 
 from sast_mcp_server import __version__
 from sast_mcp_server.aggregator import run_all_scanners
+from sast_mcp_server.auth import AuthProvider
+from sast_mcp_server.cache import ScanCache
 from sast_mcp_server.enrichment.git_diff import get_modified_files
 from sast_mcp_server.enrichment.ignore_manager import IgnoreManager
 from sast_mcp_server.models import ConfidenceLevel, SeverityLevel
+from sast_mcp_server.prompts import register_prompts
+from sast_mcp_server.resources import register_resources
 from sast_mcp_server.sarif import findings_to_sarif
 from sast_mcp_server.scanners.factory import SCANNER_INFO, ScannerFactory
 
@@ -49,9 +55,16 @@ mcp = FastMCP(
         "njsscan (JavaScript), Bearer (multi-language), Semgrep (30+ languages), "
         "Trivy (vulnerabilities, secrets, IaC), CodeQL (deep semantic analysis), "
         "or Checkov (IaC policy checks). "
-        "Use scan_all to run all installed scanners at once with deduplication."
+        "Use scan_all to run all installed scanners at once with deduplication. "
+        "Use save_baseline/compare_baseline for trend analysis. "
+        "MCP Resources provide read-only security dashboards. "
+        "MCP Prompts provide pre-built security workflows."
     ),
 )
+
+# Register MCP Resources and Prompts
+register_resources(mcp)
+register_prompts(mcp)
 
 # Valid enum values for input validation
 _VALID_SEVERITIES = {s.value for s in SeverityLevel}
@@ -503,6 +516,223 @@ async def scan_all(
     return "\n".join(output)
 
 
+# ---------------------------------------------------------------------------
+# Baseline Tools
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def save_baseline(
+    target_path: str,
+    tag: str = "latest",
+    scanner_name: str = "bearer",
+    min_severity: str = "LOW",
+    min_confidence: str = "LOW",
+) -> str:
+    """Run a scan and save the results as a named baseline for future comparison.
+
+    Args:
+        target_path: The absolute path to the directory to scan.
+        scanner_name: Scanner to use. Defaults to 'bearer'.
+        tag: A name for this baseline (e.g., 'main', 'pre-release').
+            Defaults to 'latest'.
+        min_severity: Minimum severity to include (LOW, MEDIUM, HIGH, CRITICAL).
+        min_confidence: Minimum confidence to include (LOW, MEDIUM, HIGH).
+    """
+    if not os.path.exists(target_path):
+        return f"Error: Target path '{target_path}' does not exist."
+
+    min_severity = min_severity.upper().strip()
+    min_confidence = min_confidence.upper().strip()
+
+    if min_severity not in _VALID_SEVERITIES:
+        return (
+            f"Error: Invalid min_severity '{min_severity}'. "
+            f"Valid values: {', '.join(sorted(_VALID_SEVERITIES))}"
+        )
+    if min_confidence not in _VALID_CONFIDENCES:
+        return (
+            f"Error: Invalid min_confidence '{min_confidence}'. "
+            f"Valid values: {', '.join(sorted(_VALID_CONFIDENCES))}"
+        )
+
+    # Run scan
+    try:
+        scanner = ScannerFactory.get_scanner(scanner_name)
+    except ValueError as e:
+        return f"Error: {e}"
+
+    try:
+        await scanner.check_dependency()
+    except RuntimeError as e:
+        return f"Dependency Check Failed: {e}"
+
+    start_ms = int(time.time() * 1000)
+    try:
+        findings = await scanner.scan(
+            target_path,
+            min_severity=min_severity,
+            min_confidence=min_confidence,
+            timeout=SCAN_TIMEOUT,
+        )
+    except RuntimeError as e:
+        return f"Scan Failed: {e}"
+    duration_ms = int(time.time() * 1000) - start_ms
+
+    # Save to cache
+    cache = ScanCache(target_path)
+    cache_id = cache.save_scan(
+        scanner_name=scanner_name,
+        findings=findings,
+        tag=tag,
+        min_severity=min_severity,
+        duration_ms=duration_ms,
+    )
+
+    return (
+        f"✅ Baseline saved successfully!\n\n"
+        f"**Tag:** `{tag}`\n"
+        f"**Scanner:** {scanner_name}\n"
+        f"**Findings:** {len(findings)}\n"
+        f"**Duration:** {duration_ms}ms\n"
+        f"**Cache ID:** `{cache_id}`\n\n"
+        f"Use `compare_baseline` with `tag=\"{tag}\"` to compare "
+        f"future scans against this baseline."
+    )
+
+
+@mcp.tool()
+async def compare_baseline(
+    target_path: str,
+    tag: str = "latest",
+    scanner_name: str = "bearer",
+    min_severity: str = "LOW",
+    min_confidence: str = "LOW",
+) -> str:
+    """Compare current scan results against a saved baseline.
+
+    Shows new vulnerabilities, fixed vulnerabilities, and severity trends.
+
+    Args:
+        target_path: The absolute path to the directory to scan.
+        tag: The baseline tag to compare against. Defaults to 'latest'.
+        scanner_name: Scanner to use. Defaults to 'bearer'.
+        min_severity: Minimum severity (LOW, MEDIUM, HIGH, CRITICAL).
+        min_confidence: Minimum confidence (LOW, MEDIUM, HIGH).
+    """
+    if not os.path.exists(target_path):
+        return f"Error: Target path '{target_path}' does not exist."
+
+    min_severity = min_severity.upper().strip()
+    min_confidence = min_confidence.upper().strip()
+
+    if min_severity not in _VALID_SEVERITIES:
+        return (
+            f"Error: Invalid min_severity '{min_severity}'. "
+            f"Valid values: {', '.join(sorted(_VALID_SEVERITIES))}"
+        )
+
+    # Load baseline
+    cache = ScanCache(target_path)
+    baseline = cache.load_by_tag(scanner_name, tag)
+    if baseline is None:
+        return (
+            f"No baseline found with tag '{tag}' for scanner '{scanner_name}'.\n\n"
+            f"Create one first with:\n"
+            f"`save_baseline(target_path=\"{target_path}\", "
+            f"tag=\"{tag}\", scanner_name=\"{scanner_name}\")`"
+        )
+
+    # Run current scan
+    try:
+        scanner = ScannerFactory.get_scanner(scanner_name)
+    except ValueError as e:
+        return f"Error: {e}"
+
+    try:
+        await scanner.check_dependency()
+    except RuntimeError as e:
+        return f"Dependency Check Failed: {e}"
+
+    try:
+        current_findings = await scanner.scan(
+            target_path,
+            min_severity=min_severity,
+            min_confidence=min_confidence,
+            timeout=SCAN_TIMEOUT,
+        )
+    except RuntimeError as e:
+        return f"Scan Failed: {e}"
+
+    # Compare
+    diff = cache.compare(baseline, current_findings)
+
+    # Format output
+    output = ["### Baseline Comparison Report"]
+    output.append(f"**Baseline tag:** `{tag}` (from {baseline.timestamp})")
+    output.append(f"**Scanner:** {scanner_name}")
+    output.append(
+        f"**Baseline:** {diff.baseline_total} findings → "
+        f"**Current:** {diff.current_total} findings\n"
+    )
+
+    # Severity trend
+    output.append("#### Severity Trend")
+    for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW"]:
+        trend = diff.severity_trend.get(sev, {})
+        delta = trend.get("delta", 0)
+        indicator = "🟢" if delta < 0 else ("🔴" if delta > 0 else "⚪")
+        delta_str = f"+{delta}" if delta > 0 else str(delta)
+        output.append(
+            f"- {indicator} **{sev}:** {trend.get('baseline', 0)} → "
+            f"{trend.get('current', 0)} ({delta_str})"
+        )
+    output.append("")
+
+    # New findings
+    if diff.new_findings:
+        output.append(
+            f"#### 🔴 New Findings ({len(diff.new_findings)})"
+        )
+        for f in diff.new_findings[:10]:
+            output.append(
+                f"- [{f.severity.value}] **{f.title}** — "
+                f"{f.file}:{f.line_start}"
+            )
+        if len(diff.new_findings) > 10:
+            output.append(
+                f"  _(... and {len(diff.new_findings) - 10} more)_"
+            )
+        output.append("")
+
+    # Fixed findings
+    if diff.fixed_findings:
+        output.append(
+            f"#### 🟢 Fixed Findings ({len(diff.fixed_findings)})"
+        )
+        for f in diff.fixed_findings[:10]:
+            output.append(
+                f"- ~~[{f.severity.value}] {f.title} — "
+                f"{f.file}:{f.line_start}~~"
+            )
+        if len(diff.fixed_findings) > 10:
+            output.append(
+                f"  _(... and {len(diff.fixed_findings) - 10} more)_"
+            )
+        output.append("")
+
+    # Summary
+    if not diff.new_findings and not diff.fixed_findings:
+        output.append("#### ⚪ No changes since baseline.\n")
+    elif not diff.new_findings:
+        output.append("#### ✅ No new vulnerabilities! Security is improving.\n")
+
+    output.append(
+        f"**Unchanged:** {len(diff.unchanged_findings)} findings"
+    )
+
+    return "\n".join(output)
+
+
+
 def _parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -511,63 +741,77 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--transport",
-        choices=["stdio", "sse"],
+        choices=["stdio", "sse", "streamable-http"],
         default="stdio",
-        help="Transport protocol: 'stdio' for local agents (default), 'sse' for remote HTTP/SSE.",
+        help=(
+            "Transport protocol: 'stdio' for local agents (default), "
+            "'streamable-http' for production HTTP (recommended), "
+            "'sse' for legacy HTTP/SSE (deprecated)."
+        ),
     )
     parser.add_argument(
         "--host",
         default="0.0.0.0",
-        help="Host to bind the SSE server to (default: 0.0.0.0). Only used with --transport=sse.",
+        help="Host to bind the HTTP server to (default: 0.0.0.0).",
     )
     parser.add_argument(
         "--port",
         type=int,
         default=8080,
-        help="Port for the SSE server (default: 8080). Only used with --transport=sse.",
+        help="Port for the HTTP server (default: 8080).",
+    )
+    parser.add_argument(
+        "--stateless",
+        action="store_true",
+        help="Run in stateless mode for horizontally-scaled deployments.",
     )
     return parser.parse_args()
 
 
-def _validate_api_key() -> bool:
-    """Check if API key authentication is configured and valid.
+def _validate_auth() -> AuthProvider:
+    """Initialize and validate authentication.
 
-    When SAST_MCP_API_KEY env var is set, the server requires clients to
-    provide the same key. For stdio transport this is checked once at startup.
-    For SSE transport, the key should be provided as a Bearer token in the
-    Authorization header by the MCP client.
+    Supports:
+    - Simple API key via SAST_MCP_API_KEY (backward-compatible)
+    - JWT tokens via SAST_MCP_JWT_SECRET
+    - No auth (for local stdio transport)
 
     Returns:
-        True if auth is not required or is valid.
+        Configured AuthProvider instance.
     """
-    api_key = os.environ.get("SAST_MCP_API_KEY", "").strip()
-    if api_key:
+    auth = AuthProvider()
+    status = auth.get_status()
+
+    if status["enabled"]:
         logger.info(
-            "API key authentication is ENABLED (key length: %d chars)", len(api_key)
+            "Authentication ENABLED (mode: %s)", status["mode"]
         )
-        return True
     else:
         logger.info(
-            "API key authentication is DISABLED. "
-            "Set SAST_MCP_API_KEY env var to enable it for remote deployments."
+            "Authentication DISABLED. "
+            "Set SAST_MCP_API_KEY or SAST_MCP_JWT_SECRET for remote deployments."
         )
-        return False
+
+    return auth
 
 
 def main():
     """Entry point for the MCP server.
 
-    Supports two transport modes:
+    Supports three transport modes:
     - stdio (default): For local agent integrations (Gemini CLI, Claude Desktop, etc.)
-    - sse: For remote deployments over HTTP/SSE with optional API key auth
+    - streamable-http: For production HTTP deployments (recommended)
+    - sse: Legacy HTTP/SSE transport (deprecated)
 
     Environment variables:
-        SAST_MCP_API_KEY: API key for authentication (required for secure remote deployments)
+        SAST_MCP_API_KEY: Static API key for authentication
+        SAST_MCP_JWT_SECRET: HMAC-SHA256 secret for JWT token validation
         SAST_MCP_TIMEOUT: Scan timeout in seconds (default: 300)
         SAST_MCP_LOG_LEVEL: Logging level (default: INFO)
+        SAST_MCP_CACHE_TTL: Cache time-to-live in seconds (default: 86400)
     """
     args = _parse_args()
-    has_auth = _validate_api_key()
+    auth = _validate_auth()
 
     logger.info(
         "Starting SAST MCP Server v%s (transport=%s)",
@@ -575,13 +819,43 @@ def main():
         args.transport,
     )
 
-    if args.transport == "sse":
-        if not has_auth:
+    if args.transport == "streamable-http":
+        if not auth.auth_enabled:
             logger.warning(
-                "⚠️  Running SSE server WITHOUT authentication. "
-                "Set SAST_MCP_API_KEY for production deployments."
+                "⚠️  Running Streamable HTTP server WITHOUT authentication. "
+                "Set SAST_MCP_JWT_SECRET or SAST_MCP_API_KEY "
+                "for production deployments."
             )
-        logger.info("SSE server listening on http://%s:%d", args.host, args.port)
+        logger.info(
+            "Streamable HTTP server listening on http://%s:%d/mcp",
+            args.host,
+            args.port,
+        )
+        mcp.run(
+            transport="streamable-http",
+            host=args.host,
+            port=args.port,
+        )
+    elif args.transport == "sse":
+        warnings.warn(
+            "SSE transport is deprecated. "
+            "Use --transport streamable-http instead.",
+            DeprecationWarning,
+            stacklevel=1,
+        )
+        logger.warning(
+            "⚠️  SSE transport is DEPRECATED. "
+            "Migrate to --transport streamable-http."
+        )
+        if not auth.auth_enabled:
+            logger.warning(
+                "⚠️  Running SSE server WITHOUT authentication."
+            )
+        logger.info(
+            "SSE server listening on http://%s:%d",
+            args.host,
+            args.port,
+        )
         mcp.run(transport="sse", host=args.host, port=args.port)
     else:
         mcp.run(transport="stdio")

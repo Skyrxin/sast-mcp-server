@@ -15,6 +15,8 @@ CodeQL (deep semantic analysis with taint tracking), and Checkov (Infrastructure
 5. **`ignore_vulnerability`** — Suppress a known false positive
 6. **`unignore_vulnerability`** — Re-enable a previously ignored finding
 7. **`list_ignored_vulnerabilities`** — Show all currently suppressed findings
+8. **`save_baseline`** — Save a scan result as a baseline for future comparison
+9. **`compare_baseline`** — Compare current codebase against a saved baseline
 
 ## Usage Patterns
 
@@ -37,6 +39,23 @@ Always start by calling `list_scanners` to verify which tools are available on t
 3. For each finding, suggest a fix based on the provided code context
 4. If the user confirms a false positive, use `ignore_vulnerability` with a clear reason
 
+### Regression & Trend Tracking (Baselines)
+When establishing a security posture or before a major refactor:
+1. Call `save_baseline(tag="main")` to snapshot the current state
+2. After changes, call `compare_baseline(tag="main")` to see newly introduced vs. fixed vulnerabilities
+
+### Using MCP Prompts (Workflows)
+You have access to pre-built security workflows via MCP prompts. You should invoke these when asked to perform a broad security task:
+- `security_review`: For a comprehensive codebase assessment
+- `fix_vulnerability`: For deep-dive remediation of a specific finding hash
+- `pr_security_check`: When reviewing a Pull Request or git diff
+- `compliance_report`: When asked about OWASP Top 10 or PCI-DSS compliance
+
+### Using MCP Resources (Context)
+You can access read-only contextual data without running a scan by requesting these resources:
+- `sast://dashboard/{target_path}`: View a high-level severity distribution and overall security posture
+- `sast://cache/{target_path}/latest`: View metadata of the most recent scans without waiting for execution
+
 ### CI/CD Integration
 Use `export_sarif` to generate SARIF 2.1.0 output that can be uploaded to:
 - GitHub Code Scanning
@@ -58,4 +77,4 @@ or use `limit` and `offset` for pagination.
 - Use `min_severity="MEDIUM"` as a sensible default for most scans
 - When a scan returns many results, summarize the top issues before showing details
 - Use `scan_all` for the most comprehensive security assessment
-- Use `export_sarif` when the user wants CI/CD integration or a shareable report
+- **New for v0.4.0**: Use `compare_baseline` to highlight newly introduced vulnerabilities instead of overwhelming the user with legacy issues.

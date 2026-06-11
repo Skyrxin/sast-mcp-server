@@ -1,6 +1,6 @@
 [project]
 name = "sast-mcp-server"
-version = "0.3.0"
+version = "0.4.0"
 description = "MCP server for SAST tools (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov) — scan code for security vulnerabilities from any AI agent"
 readme = "README.md"
 license = {text = "MIT"}
@@ -8,7 +8,7 @@ requires-python = ">=3.10"
 authors = [
     {name = "Abdellah"},
 ]
-keywords = ["mcp", "sast", "security", "bandit", "bearer", "njsscan", "semgrep", "trivy", "codeql", "checkov", "sarif", "ai-agent", "gemini-cli"]
+keywords = ["mcp", "sast", "security", "bandit", "bearer", "njsscan", "semgrep", "trivy", "codeql", "checkov", "sarif", "ai-agent", "gemini-cli", "oauth", "baseline", "cache", "dashboard"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -37,8 +37,11 @@ dev = [
     "ruff>=0.4.0",
     "mypy>=1.0",
 ]
+auth = [
+    "pyjwt>=2.0.0",
+]
 all = [
-    "sast-mcp-server[typescript,dev]",
+    "sast-mcp-server[typescript,dev,auth]",
 ]
 
 [project.scripts]
