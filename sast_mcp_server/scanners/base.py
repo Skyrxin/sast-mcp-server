@@ -3,6 +3,7 @@
 import hashlib
 import logging
 from abc import ABC, abstractmethod
+from typing import ClassVar
 
 from sast_mcp_server.models import Finding
 
@@ -13,7 +14,15 @@ DEFAULT_TIMEOUT = 300
 
 
 class BaseScanner(ABC):
-    """Abstract base class for all SAST scanner integrations."""
+    """Abstract base class for all SAST scanner integrations.
+
+    Subclasses MUST set the ``name`` class attribute to their registry key
+    (e.g. ``"bandit"``). It is used both as the ``Finding.scanner`` value and
+    by callers that persist results keyed by scanner name.
+    """
+
+    #: Registry key / display name for this scanner. Overridden by subclasses.
+    name: ClassVar[str] = ""
 
     @abstractmethod
     async def check_dependency(self) -> None:

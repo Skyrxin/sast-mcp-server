@@ -67,6 +67,8 @@ class TrivyScanner(BaseScanner):
     - Infrastructure-as-Code misconfigurations (Terraform, K8s, Docker, etc.)
     """
 
+    name = "trivy"
+
     async def check_dependency(self) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(

@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 class BearerScanner(BaseScanner):
     """Scanner integration for Bearer (multi-language SAST)."""
 
+    name = "bearer"
+
     async def check_dependency(self) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(

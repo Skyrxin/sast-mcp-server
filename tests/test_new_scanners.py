@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import pytest
 
@@ -10,7 +10,10 @@ from sast_mcp_server.models import ConfidenceLevel, SeverityLevel
 from sast_mcp_server.scanners.checkov import CheckovScanner
 from sast_mcp_server.scanners.codeql import CodeQLScanner
 from sast_mcp_server.scanners.factory import ScannerFactory
+from sast_mcp_server.scanners.gitleaks import GitleaksScanner
+from sast_mcp_server.scanners.osv_scanner import OsvScanner
 from sast_mcp_server.scanners.trivy import TrivyScanner
+from sast_mcp_server.scanners.zap import ZapScanner
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -49,9 +52,7 @@ class TestTrivyScanner:
         fixture_data = _load_fixture("trivy_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # Should have: 2 vulns + 1 secret + 2 misconfigs = 5 findings
@@ -63,9 +64,7 @@ class TestTrivyScanner:
         fixture_data = _load_fixture("trivy_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="CRITICAL")
 
         # Only CRITICAL findings: the AWS secret
@@ -80,9 +79,7 @@ class TestTrivyScanner:
         fixture_data = _load_fixture("trivy_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # IaC findings should contain the check ID
@@ -95,9 +92,7 @@ class TestTrivyScanner:
         fixture_data = _load_fixture("trivy_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="HIGH")
 
         # Only HIGH and CRITICAL: 1 HIGH vuln + 1 CRITICAL secret + 1 HIGH misconfig = 3
@@ -110,9 +105,7 @@ class TestTrivyScanner:
         fixture_data = _load_fixture("trivy_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan(
                     "tests/fixtures",
                     modified_files={"nonexistent_file.py"},
@@ -125,8 +118,8 @@ class TestTrivyScanner:
         """Test that invalid JSON from Trivy raises RuntimeError."""
         mock_proc = _mock_subprocess("not valid json", stderr_data="Error occurred")
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
+        with patch(
+            "asyncio.create_subprocess_exec", return_value=mock_proc
         ), pytest.raises(RuntimeError, match="invalid JSON"):
             await scanner.scan("tests/fixtures")
 
@@ -250,9 +243,7 @@ class TestCheckovScanner:
         fixture_data = _load_fixture("checkov_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # 2 failed terraform checks + 1 failed dockerfile check = 3
@@ -265,9 +256,7 @@ class TestCheckovScanner:
         fixture_data = _load_fixture("checkov_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         severities = {f.severity for f in findings}
@@ -281,9 +270,7 @@ class TestCheckovScanner:
         fixture_data = _load_fixture("checkov_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="HIGH")
 
         # Only HIGH: the S3 versioning check
@@ -296,9 +283,7 @@ class TestCheckovScanner:
         fixture_data = _load_fixture("checkov_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # The passed check (CKV_AWS_18) should NOT appear
@@ -311,9 +296,7 @@ class TestCheckovScanner:
         fixture_data = _load_fixture("checkov_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         for f in findings:
@@ -324,8 +307,8 @@ class TestCheckovScanner:
         """Test that invalid JSON from Checkov raises RuntimeError."""
         mock_proc = _mock_subprocess("not valid json", stderr_data="Error")
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
+        with patch(
+            "asyncio.create_subprocess_exec", return_value=mock_proc
         ), pytest.raises(RuntimeError, match="invalid JSON"):
             await scanner.scan("tests/fixtures")
 
@@ -358,3 +341,104 @@ class TestNewScannerFactory:
         assert "trivy" in scanners
         assert "codeql" in scanners
         assert "checkov" in scanners
+
+
+@pytest.mark.asyncio
+class TestGitleaksScanner:
+    async def test_parse_findings(self):
+        scanner = GitleaksScanner()
+
+        output = [
+            {
+                "Description": "Generic API Key",
+                "StartLine": 10,
+                "EndLine": 10,
+                "File": "config.yaml",
+                "Match": "api_key = 'abc123xyz'",
+                "Secret": "abc123xyz",
+                "Commit": "abcde123",
+                "Author": "dev@example.com",
+                "Date": "2023-01-01T00:00:00Z",
+                "RuleID": "generic-api-key"
+            }
+        ]
+
+        mock_proc = _mock_subprocess("", returncode=1)
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), \
+                patch("os.path.exists", return_value=True), \
+                patch("os.path.getsize", return_value=100), \
+                patch("builtins.open", mock_open(read_data=json.dumps(output))):
+            findings = await scanner.scan("/target")
+
+            assert len(findings) == 1
+            assert findings[0].title == "Leaked Secret: generic-api-key"
+            assert findings[0].file == "config.yaml"
+            assert findings[0].severity == SeverityLevel.CRITICAL
+            assert "Found in commit abcde123 by dev@example.com" in findings[0].message
+
+
+@pytest.mark.asyncio
+class TestOsvScanner:
+    async def test_parse_findings(self):
+        scanner = OsvScanner()
+
+        output = {
+            "results": [
+                {
+                    "source": {"path": "/target/package.json"},
+                    "packages": [
+                        {
+                            "package": {"name": "lodash", "version": "4.17.15"},
+                            "vulnerabilities": [
+                                {
+                                    "id": "GHSA-p6mc-m468-83gw",
+                                    "summary": "Prototype Pollution in lodash",
+                                    "aliases": ["CVE-2020-8203"]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+
+        mock_proc = _mock_subprocess(json.dumps(output), returncode=1)
+
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+            findings = await scanner.scan("/target")
+
+            assert len(findings) == 1
+            assert findings[0].title == "GHSA-p6mc-m468-83gw in lodash"
+            assert findings[0].file == "package.json"
+            assert findings[0].severity == SeverityLevel.HIGH
+            assert "CVE-2020-8203" in findings[0].context
+
+
+@pytest.mark.asyncio
+class TestZapScanner:
+    async def test_parse_findings(self):
+        scanner = ZapScanner()
+        fixture_data = _load_fixture("zap_output.json")
+
+        # We only want to test the parsing logic since the orchestration runs docker
+        data = json.loads(fixture_data)
+        findings = []
+        site = data.get("site", [])
+        for s in site:
+            alerts = s.get("alerts", [])
+            for alert in alerts:
+                findings.append(scanner._parse_alert(alert, "http://localhost:8080"))
+
+        assert len(findings) == 2
+
+        # SQLi should be HIGH severity
+        sqli = [f for f in findings if "SQL Injection" in f.title][0]
+        assert sqli.severity == SeverityLevel.HIGH
+        assert sqli.confidence == ConfidenceLevel.HIGH
+        assert "http://localhost:8080/login" in sqli.context
+
+        # X-Content-Type-Options should be LOW severity
+        headers = [f for f in findings if "X-Content-Type" in f.title][0]
+        assert headers.severity == SeverityLevel.LOW
+        assert headers.confidence == ConfidenceLevel.MEDIUM

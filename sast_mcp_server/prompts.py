@@ -94,17 +94,20 @@ Follow these steps:
    - Look up the CWE or OWASP category if the finding title contains one
 
 3. **Generate the fix**
-   - Write the corrected code that resolves the vulnerability
-   - Ensure the fix maintains the original functionality
-   - Add a comment explaining why the change was made
+   - Call `generate_fix_prompt(target_path="{target_path}", finding_hash="{finding_hash}")`
+     to get a ready-to-use prompt containing the vulnerable code and context.
+   - Produce a minimal unified diff that resolves the vulnerability while
+     maintaining the original functionality.
 
-4. **Verify the fix**
-   - Explain why this fix resolves the issue
-   - Check if the fix might introduce any new issues
-   - Suggest a unit test to verify the fix
+4. **Apply and verify the fix**
+   - Call `apply_patch(target_path="{target_path}", patch=<diff>, check_only=True)`
+     to confirm the diff applies cleanly, then run it again with
+     `check_only=False` to write the change.
+   - Explain why the fix resolves the issue and whether it could introduce
+     regressions; suggest a unit test that guards against the vulnerability.
 
 5. **Report**
-   - Show a before/after diff of the changes
+   - Show the before/after diff of the changes
    - Confirm the vulnerability is resolved
    - Suggest if `ignore_vulnerability` should be used instead (for false positives)
 """

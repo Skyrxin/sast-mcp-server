@@ -27,6 +27,8 @@ _NJSSCAN_SEVERITY_MAP = {
 class NjsscanScanner(BaseScanner):
     """Scanner integration for njsscan (Node.js/JavaScript SAST)."""
 
+    name = "njsscan"
+
     async def check_dependency(self) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(

@@ -36,6 +36,8 @@ class CheckovScanner(BaseScanner):
     CloudFormation, Azure ARM, Helm, and more.
     """
 
+    name = "checkov"
+
     async def check_dependency(self) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(

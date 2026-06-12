@@ -4,19 +4,27 @@ This extension provides **SAST (Static Application Security Testing)** scanning 
 It can scan codebases for security vulnerabilities using industry-standard tools:
 Bandit (Python), njsscan (JavaScript/Node.js), Bearer (multi-language with data-flow analysis),
 Semgrep (30+ languages with community rule registry), Trivy (vulnerabilities, secrets, IaC),
-CodeQL (deep semantic analysis with taint tracking), and Checkov (Infrastructure-as-Code policies).
+CodeQL (deep semantic analysis with taint tracking), Checkov (Infrastructure-as-Code policies),
+Gitleaks (deep secret scanning in git history), OSV-Scanner (Software Composition Analysis),
+and OWASP ZAP (Dynamic Application Security Testing via Docker orchestration).
 
 ## Available Tools
 
-1. **`scan_vulnerabilities`** — Scan a directory for security vulnerabilities
+1. **`scan_vulnerabilities`** — Scan a directory for security vulnerabilities (SAST)
 2. **`scan_all`** — Run ALL installed scanners in parallel with deduplication
-3. **`export_sarif`** — Export scan results in SARIF 2.1.0 format for CI/CD
-4. **`list_scanners`** — Check which scanners are installed and available
-5. **`ignore_vulnerability`** — Suppress a known false positive
-6. **`unignore_vulnerability`** — Re-enable a previously ignored finding
-7. **`list_ignored_vulnerabilities`** — Show all currently suppressed findings
-8. **`save_baseline`** — Save a scan result as a baseline for future comparison
-9. **`compare_baseline`** — Compare current codebase against a saved baseline
+3. **`scan_git_history`** — Scan the entire `.git` history for leaked secrets (Gitleaks)
+4. **`run_active_scan`** — Run a dynamic (DAST) baseline scan by orchestrating Docker Compose (ZAP)
+5. **`export_sarif`** — Export scan results in SARIF 2.1.0 format for CI/CD
+6. **`list_scanners`** — Check which scanners are installed and available
+7. **`ignore_vulnerability`** — Suppress a known false positive
+8. **`unignore_vulnerability`** — Re-enable a previously ignored finding
+9. **`list_ignored_vulnerabilities`** — Show all currently suppressed findings
+10. **`save_baseline`** — Save a scan result as a baseline for future comparison
+11. **`compare_baseline`** — Compare current codebase against a saved baseline
+12. **`upload_to_defectdojo`** — Import a SARIF export into a DefectDojo engagement
+13. **`upload_to_github`** — Upload a SARIF report to GitHub Code Scanning
+14. **`generate_fix_prompt`** — Build an LLM prompt to fix a finding as a unified diff
+15. **`apply_patch`** — Apply an agent-generated unified diff to disk (via `git apply`)
 
 ## Usage Patterns
 
@@ -28,9 +36,11 @@ Always start by calling `list_scanners` to verify which tools are available on t
 - **JavaScript/Node.js projects** → use `scanner_name="njsscan"` or `scanner_name="semgrep"`
 - **Multi-language or uncertain** → use `scanner_name="semgrep"` (broadest coverage)
 - **Data-flow analysis needed** → use `scanner_name="bearer"`
-- **Dependency CVEs / secrets / IaC** → use `scanner_name="trivy"`
+- **Dependency CVEs / supply chain** → use `scanner_name="osv-scanner"` or `trivy`
+- **Secrets in git history** → use `scan_git_history`
 - **Deep semantic analysis** → use `scanner_name="codeql"` (slower but finds complex flaws)
 - **Infrastructure-as-Code policies** → use `scanner_name="checkov"`
+- **Dynamic Application Testing (DAST)** → use `run_active_scan` (orchestrates ZAP via Docker)
 - **Comprehensive scan** → use `scan_all` to run everything installed at once
 
 ### Scanning Workflow
@@ -62,6 +72,16 @@ Use `export_sarif` to generate SARIF 2.1.0 output that can be uploaded to:
 - GitLab SAST
 - Azure DevOps
 - Any SARIF-compatible security dashboard
+
+### Dashboard Upload & AI Remediation (v0.6.0)
+- After `export_sarif(output_path=...)`, push the report to a dashboard with
+  `upload_to_defectdojo` or `upload_to_github`. Credentials come from
+  environment variables only (`DEFECTDOJO_URL`/`DEFECTDOJO_API_KEY`,
+  `GITHUB_TOKEN`) — never ask the user to paste secrets as arguments.
+- To remediate a finding: call `generate_fix_prompt(target_path, finding_hash)`
+  to get an LLM-ready prompt, produce a unified diff, then `apply_patch` with
+  `check_only=True` before applying for real. The finding must come from a
+  cached scan (`scan_all`/`save_baseline`).
 
 ### Incremental Scanning
 When reviewing a pull request or recent changes, use `git_diff_only=True` to only scan modified files.

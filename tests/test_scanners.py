@@ -48,9 +48,7 @@ class TestBanditScanner:
         fixture_data = _load_fixture("bandit_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         assert len(findings) == 2
@@ -66,9 +64,7 @@ class TestBanditScanner:
         fixture_data = _load_fixture("bandit_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="MEDIUM")
 
         # Only the MEDIUM severity finding should pass (LOW is filtered)
@@ -81,9 +77,7 @@ class TestBanditScanner:
         fixture_data = _load_fixture("bandit_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan(
                     "tests/fixtures", min_severity="LOW", min_confidence="HIGH"
                 )
@@ -98,9 +92,7 @@ class TestBanditScanner:
         fixture_data = _load_fixture("bandit_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan(
                     "tests/fixtures",
                     modified_files={"nonexistent_file.py"},
@@ -113,8 +105,8 @@ class TestBanditScanner:
         """Test that invalid JSON from bandit raises RuntimeError."""
         mock_proc = _mock_subprocess("not valid json", stderr_data="Error occurred")
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
+        with patch(
+            "asyncio.create_subprocess_exec", return_value=mock_proc
         ), pytest.raises(RuntimeError, match="invalid JSON"):
             await scanner.scan("tests/fixtures")
 
@@ -145,9 +137,7 @@ class TestBearerScanner:
         fixture_data = _load_fixture("bearer_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         assert len(findings) == 2
@@ -161,9 +151,7 @@ class TestBearerScanner:
         fixture_data = _load_fixture("bearer_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # First finding has HIGH, second has MEDIUM — should NOT all be HIGH
@@ -176,9 +164,7 @@ class TestBearerScanner:
         fixture_data = _load_fixture("bearer_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # First finding has data_flow
@@ -208,9 +194,7 @@ class TestNjsscanScanner:
         fixture_data = _load_fixture("njsscan_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # Should have findings from both 'nodejs' and 'templates' categories
@@ -222,9 +206,7 @@ class TestNjsscanScanner:
         fixture_data = _load_fixture("njsscan_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         severities = {f.severity for f in findings}
@@ -238,9 +220,7 @@ class TestNjsscanScanner:
         fixture_data = _load_fixture("njsscan_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         # The node_eval_injection rule has 2 files — both should produce findings
@@ -263,9 +243,7 @@ class TestSemgrepScanner:
         fixture_data = _load_fixture("semgrep_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         assert len(findings) == 2
@@ -280,9 +258,7 @@ class TestSemgrepScanner:
         fixture_data = _load_fixture("semgrep_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="LOW")
 
         severities = {f.severity for f in findings}
@@ -296,9 +272,7 @@ class TestSemgrepScanner:
         fixture_data = _load_fixture("semgrep_output.json")
         mock_proc = _mock_subprocess(fixture_data)
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc), patch(
-            "asyncio.wait_for", return_value=mock_proc.communicate.return_value
-        ):
+        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             findings = await scanner.scan("tests/fixtures", min_severity="HIGH")
 
         # Only the ERROR (-> HIGH) finding should pass

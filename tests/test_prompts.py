@@ -17,5 +17,5 @@ def mock_mcp():
 
 def test_register_prompts(mock_mcp):
     register_prompts(mock_mcp)
-    
+
     assert mock_mcp.prompt.call_count == 4

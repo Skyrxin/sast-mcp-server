@@ -7,7 +7,7 @@
 
 **Static Application Security Testing (SAST) for AI agents.** A production-ready [MCP](https://modelcontextprotocol.io/) server that gives any AI agent the ability to scan code for security vulnerabilities.
 
-Supports **7 industry-standard scanners**:
+Supports **10 industry-standard scanners**:
 
 | Scanner | Languages / Scope | Type |
 |---------|-------------------|------|
@@ -18,6 +18,9 @@ Supports **7 industry-standard scanners**:
 | **[Trivy](https://trivy.dev/)** | All (CVEs, Secrets, IaC) | Multi-scanner |
 | **[CodeQL](https://codeql.github.com/)** | Python, JS, Java, Go, C/C++, C#, Ruby, Swift | Semantic SAST |
 | **[Checkov](https://www.checkov.io/)** | Terraform, K8s, Docker, CloudFormation | IaC policy scanner |
+| **[Gitleaks](https://gitleaks.io/)** | All (.git history) | Deep secret scanning |
+| **[OSV-Scanner](https://google.github.io/osv-scanner/)**| Multiple (lockfiles, sboms) | SCA |
+| **[OWASP ZAP](https://www.zaproxy.org/)** | RUNTIME | Dynamic (DAST) via Docker |
 
 Works with **any MCP-compatible agent**: Gemini CLI, Claude Desktop, OpenAI Agents, Cursor, Windsurf, and more.
 
@@ -25,20 +28,25 @@ Works with **any MCP-compatible agent**: Gemini CLI, Claude Desktop, OpenAI Agen
 
 ## Features
 
-- 🔍 **7 SAST scanners** with unified output format
+- 🔍 **10 SAST/SCA/DAST scanners** with a unified output format
 - 🌳 **AST-aware context** — shows the full enclosing function, not just a line number
 - 📊 **Severity & confidence filtering** — focus on what matters
 - 🔀 **Git diff mode** — scan only modified files for incremental reviews
 - 🙈 **Ignore management** — suppress false positives with audit trail
 - 📄 **Pagination** — handle large codebases without overwhelming the agent
-- 🌐 **Dual transport** — stdio (local) or SSE/HTTP (remote deployments)
-- 🔐 **API key authentication** — secure remote deployments
+- 🌐 **Dual transport** — stdio (local) or Streamable HTTP (remote deployments)
+- 🔐 **JWT & API key authentication** — secure remote deployments
 - 📦 **One command install** — `pip install sast-mcp-server`
 - 🚀 **Multi-scanner mode** — run all installed scanners in parallel with deduplication
 - 📋 **SARIF export** — CI/CD integration with GitHub, GitLab, Azure DevOps
 - 🏗️ **IaC scanning** — Terraform, Kubernetes, Docker security policies
-- 🔑 **Secret detection** — find hardcoded API keys, tokens, and passwords
-- 📦 **SCA / dependency CVEs** — scan lock files for known vulnerabilities
+- 🔑 **Secret detection** — find hardcoded API keys, tokens, and passwords in code and git history
+- 📦 **SCA / dependency CVEs** — scan lock files for known vulnerabilities against the OSV database
+- 🕷️ **DAST** — dynamic baseline scans of running apps via OWASP ZAP + Docker
+- 📈 **Baselines & trend tracking** — cache scans and diff against a saved baseline
+- 🤖 **MCP Prompts & Resources** — pre-built security workflows and live dashboards for agents
+- 📤 **Dashboard integrations** — push SARIF results to DefectDojo or GitHub Code Scanning
+- 🩹 **AI-assisted remediation** — generate fix prompts and apply agent-written patches via `git apply`
 
 ---
 
@@ -174,6 +182,23 @@ Run ALL installed scanners in parallel with automatic deduplication. **Recommend
 | `limit` | int | `50` | Max findings to return |
 | `offset` | int | `0` | Pagination offset |
 
+### `scan_git_history`
+Scan the entire `.git` history for leaked secrets and credentials using Gitleaks.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | `"."` | Path to the repository root (must contain `.git`) |
+| `min_severity` | string | `"LOW"` | Minimum severity to report |
+
+### `run_active_scan`
+Run a dynamic (DAST) baseline scan with OWASP ZAP by orchestrating a Docker Compose stack.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Directory containing the docker-compose file |
+| `docker_compose_file` | string | *required* | Name of the docker-compose file (e.g. `docker-compose.yml`) |
+| `target_url` | string | *required* | URL of the running app once it's up (e.g. `http://localhost:8080`) |
+
 ### `export_sarif`
 Export scan results in SARIF 2.1.0 format for CI/CD integration.
 
@@ -196,6 +221,70 @@ Re-enable a previously suppressed finding.
 
 ### `list_ignored_vulnerabilities`
 Show all currently suppressed findings for a project.
+
+### `save_baseline`
+Run a scan and cache the results as a named baseline for future trend comparison.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Path to scan |
+| `tag` | string | `"latest"` | Name for this baseline (e.g. `main`, `pre-release`) |
+| `scanner_name` | string | `"bearer"` | Scanner to use |
+| `min_severity` | string | `"LOW"` | Minimum severity to include |
+| `min_confidence` | string | `"LOW"` | Minimum confidence to include |
+
+### `compare_baseline`
+Compare a fresh scan against a saved baseline to highlight new and fixed findings.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Path to scan |
+| `tag` | string | `"latest"` | Baseline tag to compare against |
+| `scanner_name` | string | `"bearer"` | Scanner to use |
+| `min_severity` | string | `"LOW"` | Minimum severity to include |
+| `min_confidence` | string | `"LOW"` | Minimum confidence to include |
+
+### `upload_to_defectdojo`
+Import a SARIF export into a DefectDojo engagement. Requires `DEFECTDOJO_URL`
+and `DEFECTDOJO_API_KEY` environment variables.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `sarif_path` | string | *required* | Path to a SARIF file from `export_sarif` |
+| `engagement_id` | int | *required* | Target DefectDojo engagement ID |
+| `active` | bool | `true` | Mark imported findings active |
+| `verified` | bool | `false` | Mark imported findings verified |
+
+### `upload_to_github`
+Upload a SARIF report to GitHub Code Scanning. Requires a `GITHUB_TOKEN` with
+`security_events: write` scope.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `sarif_path` | string | *required* | Path to a SARIF file from `export_sarif` |
+| `repo` | string | *required* | Repository in `owner/name` form |
+| `commit_sha` | string | *required* | Full commit SHA the results apply to |
+| `ref` | string | *required* | Fully qualified ref, e.g. `refs/heads/main` |
+
+### `generate_fix_prompt`
+Package a cached finding's vulnerable code and context into an LLM-ready prompt
+that asks for a strict unified diff fix.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Scanned project root (with `.sast-mcp-cache`) |
+| `finding_hash` | string | *required* | Hash of the finding to fix (from scan output) |
+| `context_window` | int | `15` | Source lines to include before/after the finding |
+
+### `apply_patch`
+Apply an agent-generated unified diff to disk via `git apply` (paths that escape
+the target directory are rejected).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Directory the patch paths are relative to |
+| `patch` | string | *required* | The unified diff text to apply |
+| `check_only` | bool | `false` | Validate without modifying files |
 
 ---
 
@@ -234,32 +323,41 @@ uv run sast-mcp-server --transport streamable-http --port 8080 --host 0.0.0.0
 
 > **Note**: The old `sse` transport is deprecated. Please migrate to `streamable-http`.
 
-## Features
+## Core Workflows
 
 ### 1. Unified Vulnerability Scanning
 Run any of the installed scanners individually (`scan_vulnerabilities(scanner_name="bandit")`) or run **all of them at once** using `scan_all`.
 
-### 2. Baseline & Trend Tracking
+### 2. Deep Secret & Dynamic Scanning
+Use `scan_git_history` to find API keys leaked years ago, or `run_active_scan` to spin up your application with Docker Compose and test it dynamically with OWASP ZAP.
+
+### 3. Baseline & Trend Tracking
 Save a scan as a named baseline and compare future scans against it to track new vulnerabilities, fixed issues, and severity trends over time.
 - `save_baseline(target_path=".", tag="main")`
 - `compare_baseline(target_path=".", tag="main")`
 
-### 3. CI/CD Integration
+### 4. CI/CD Integration
 Export scan results to SARIF format (`export_sarif`) to integrate with GitHub Code Scanning, GitLab SAST, or any other SARIF-compatible platform.
 
-### 4. MCP Prompts (Security Workflows)
+### 5. MCP Prompts (Security Workflows)
 Pre-built security workflows that guide AI agents:
 - `security_review`: Full codebase assessment
 - `fix_vulnerability`: Focused remediation advisor
 - `pr_security_check`: Scan only git diffs and enforce a severity gate
 - `compliance_report`: Generate an OWASP Top 10 or PCI-DSS report
 
-### 5. MCP Resources (Security Dashboards)
+### 6. MCP Resources (Security Dashboards)
 Read-only contextual data for AI agents without running a full scan:
 - `sast://dashboard/{path}`: Security posture dashboard
 - `sast://config`: Server configuration and status
 - `sast://scanners`: Available scanners and languages
 - `sast://cache/{path}/latest`: Latest scan results metadata
+
+### 7. Dashboard Upload & AI-Assisted Remediation
+Push SARIF results to external platforms and remediate findings with agent-written patches:
+- `upload_to_defectdojo` / `upload_to_github`: Push a SARIF export to a dashboard
+- `generate_fix_prompt`: Build an LLM-ready prompt for a specific finding
+- `apply_patch`: Apply the resulting unified diff via `git apply`
 
 ### Docker
 
@@ -278,7 +376,11 @@ docker run -p 8080:8080 -e SAST_MCP_API_KEY=your-key sast-mcp-server --transport
 |----------|---------|-------------|
 | `SAST_MCP_TIMEOUT` | `300` | Scan timeout in seconds |
 | `SAST_MCP_LOG_LEVEL` | `INFO` | Log level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `SAST_MCP_API_KEY` | *(none)* | API key for SSE authentication |
+| `SAST_MCP_API_KEY` | *(none)* | API key for remote (HTTP) authentication |
+| `SAST_MCP_JWT_SECRET` | *(none)* | HMAC-SHA256 secret for JWT bearer auth |
+| `DEFECTDOJO_URL` | *(none)* | Base URL of a DefectDojo instance (for `upload_to_defectdojo`) |
+| `DEFECTDOJO_API_KEY` | *(none)* | DefectDojo API v2 token |
+| `GITHUB_TOKEN` | *(none)* | Token with `security_events: write` (for `upload_to_github`) |
 
 ---
 
@@ -312,6 +414,10 @@ sast_mcp_server/
 ├── models.py            # Typed data models (Finding, Severity, etc.)
 ├── sarif.py             # SARIF 2.1.0 export and parsing
 ├── aggregator.py        # Multi-scanner parallel execution + deduplication
+├── cache.py             # Scan result caching, baselines, and comparison
+├── auth.py              # JWT / API key authentication for remote transports
+├── prompts.py           # MCP prompt templates (security workflows)
+├── resources.py         # MCP resources (sast:// dashboards and metadata)
 ├── scanners/
 │   ├── base.py          # Abstract scanner base class
 │   ├── factory.py       # Scanner registry and factory
@@ -321,11 +427,19 @@ sast_mcp_server/
 │   ├── semgrep.py       # Semgrep (30+ languages)
 │   ├── trivy.py         # Trivy (CVEs, secrets, IaC)
 │   ├── codeql.py        # CodeQL (deep semantic SAST)
-│   └── checkov.py       # Checkov (IaC policies)
-└── enrichment/
-    ├── ast_context.py   # AST-aware code context extraction
-    ├── git_diff.py      # Git diff for incremental scanning
-    └── ignore_manager.py # Finding ignore list management
+│   ├── checkov.py       # Checkov (IaC policies)
+│   ├── gitleaks.py      # Gitleaks (git history secret scanning)
+│   ├── osv_scanner.py   # OSV-Scanner (SCA / dependency CVEs)
+│   └── zap.py           # OWASP ZAP (DAST via Docker)
+├── enrichment/
+│   ├── ast_context.py   # AST-aware code context extraction
+│   ├── git_diff.py      # Git diff for incremental scanning
+│   ├── ignore_manager.py # Finding ignore list management
+│   ├── patch_prompt.py  # Builds LLM prompts to fix a cached finding
+│   └── patch_apply.py   # Applies agent-generated diffs via `git apply`
+└── integrations/
+    ├── defectdojo.py    # Upload SARIF to DefectDojo
+    └── github.py        # Upload SARIF to GitHub Code Scanning
 ```
 
 ---

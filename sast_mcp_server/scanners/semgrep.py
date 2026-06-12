@@ -31,6 +31,8 @@ class SemgrepScanner(BaseScanner):
     30+ languages and has a large community rule registry.
     """
 
+    name = "semgrep"
+
     async def check_dependency(self) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(

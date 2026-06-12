@@ -24,6 +24,11 @@ from sast_mcp_server.auth import AuthProvider
 from sast_mcp_server.cache import ScanCache
 from sast_mcp_server.enrichment.git_diff import get_modified_files
 from sast_mcp_server.enrichment.ignore_manager import IgnoreManager
+from sast_mcp_server.enrichment.patch_apply import apply_unified_diff
+from sast_mcp_server.enrichment.patch_prompt import build_patch_prompt
+from sast_mcp_server.integrations import IntegrationError
+from sast_mcp_server.integrations.defectdojo import upload_to_defectdojo as _dd_upload
+from sast_mcp_server.integrations.github import upload_to_github as _gh_upload
 from sast_mcp_server.models import ConfidenceLevel, SeverityLevel
 from sast_mcp_server.prompts import register_prompts
 from sast_mcp_server.resources import register_resources
@@ -57,6 +62,8 @@ mcp = FastMCP(
         "or Checkov (IaC policy checks). "
         "Use scan_all to run all installed scanners at once with deduplication. "
         "Use save_baseline/compare_baseline for trend analysis. "
+        "Push results to dashboards with upload_to_defectdojo / upload_to_github. "
+        "Use generate_fix_prompt + apply_patch to remediate findings as diffs. "
         "MCP Resources provide read-only security dashboards. "
         "MCP Prompts provide pre-built security workflows."
     ),
@@ -292,6 +299,124 @@ async def list_ignored_vulnerabilities(target_path: str) -> str:
         output.append("")
 
     return "\n".join(output)
+
+
+@mcp.tool()
+async def scan_git_history(
+    target_path: str = ".",
+    min_severity: str = "LOW",
+) -> str:
+    """Scan the entire git history for leaked secrets and credentials using Gitleaks.
+
+    Traditional SAST only scans the current state of files. This tool deeply
+    analyzes the `.git` directory to find API keys, passwords, and tokens
+    that were committed in the past but may still be valid.
+
+    Args:
+        target_path: Path to the repository root (must contain a .git directory).
+        min_severity: Minimum severity threshold (defaults to LOW).
+
+    Returns:
+        Formatted markdown summary of leaked secrets.
+    """
+    target_path = os.path.abspath(target_path)
+    if not os.path.isdir(os.path.join(target_path, ".git")):
+        return f"Error: {target_path} is not a valid git repository. A .git directory is required."
+
+    try:
+        scanner = ScannerFactory.get_scanner("gitleaks")
+        await scanner.check_dependency()
+    except ValueError as e:
+        return f"Error: {str(e)}"
+    except RuntimeError as e:
+        return f"Error: {str(e)}"
+
+    try:
+        findings = await scanner.scan(
+            target_path=target_path,
+            min_severity=min_severity,
+        )
+    except Exception as e:
+        logger.error(f"Scan failed: {e}", exc_info=True)
+        return f"Scan failed: {str(e)}"
+
+    if not findings:
+        return "✅ No leaked secrets found in the git history."
+
+    # Cache the scan
+    cache = ScanCache(target_path)
+    cache.save_scan(scanner.name, findings)
+
+    summary = f"⚠️ Found {len(findings)} leaked secrets in git history:\n\n"
+    for idx, f in enumerate(findings, 1):
+        summary += f"{idx}. **{f.title}** ({f.severity.value})\n"
+        summary += f"   - File: `{f.file}:{f.line_start}`\n"
+        summary += f"   - {f.message}\n"
+        summary += f"   - Context: `{f.context}`\n\n"
+
+    summary += (
+        "\n> **Action Required**: Use `git-filter-repo` or BFG Repo-Cleaner to "
+        "completely remove these secrets from history, then rotate the exposed "
+        "credentials immediately."
+    )
+    return summary
+
+
+@mcp.tool()
+async def run_active_scan(
+    target_path: str,
+    docker_compose_file: str,
+    target_url: str,
+) -> str:
+    """Run an active dynamic scan (DAST) using OWASP ZAP.
+
+    Unlike SAST which only looks at code, this orchestrates spinning up the
+    application via Docker Compose, waiting for it to be ready, and then
+    running a ZAP dynamic baseline scan against the running instance.
+
+    Args:
+        target_path: Path to the directory containing the docker-compose file.
+        docker_compose_file: The name of the docker-compose file (e.g. docker-compose.yml).
+        target_url: The URL of the target application once it's up (e.g. http://localhost:8080).
+
+    Returns:
+        Formatted markdown summary of runtime vulnerabilities.
+    """
+    target_path = os.path.abspath(target_path)
+    if not os.path.isdir(target_path):
+        return f"Error: target_path {target_path} is not a valid directory."
+
+    try:
+        scanner = ScannerFactory.get_scanner("zap")
+        await scanner.check_dependency()
+    except Exception as e:
+        return f"Error initializing ZAP: {str(e)}"
+
+    # We must typecast to ZapScanner or just use it directly
+    if not hasattr(scanner, "run_dynamic_scan"):
+        return "Error: Scanner does not support dynamic scanning."
+
+    try:
+        # pylint: disable=no-member
+        findings = await scanner.run_dynamic_scan(
+            target_path=target_path,
+            docker_compose_file=docker_compose_file,
+            target_url=target_url
+        )
+    except Exception as e:
+        logger.error(f"ZAP Dynamic Scan failed: {e}", exc_info=True)
+        return f"Dynamic scan failed: {str(e)}"
+
+    if not findings:
+        return f"✅ ZAP Active Scan completed against {target_url}. No vulnerabilities found."
+
+    summary = f"⚠️ Found {len(findings)} runtime vulnerabilities in {target_url}:\n\n"
+    for idx, f in enumerate(findings, 1):
+        summary += f"{idx}. **{f.title}** ({f.severity.value})\n"
+        summary += f"   - {f.message}\n\n"
+        summary += f"   ```\n   {f.context}\n   ```\n\n"
+
+    return summary
 
 
 @mcp.tool()
@@ -731,6 +856,139 @@ async def compare_baseline(
 
     return "\n".join(output)
 
+
+
+# ---------------------------------------------------------------------------
+# Dashboard Integrations
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def upload_to_defectdojo(
+    sarif_path: str,
+    engagement_id: int,
+    active: bool = True,
+    verified: bool = False,
+) -> str:
+    """Upload a SARIF report to a DefectDojo engagement.
+
+    Requires the DEFECTDOJO_URL and DEFECTDOJO_API_KEY environment variables.
+    Generate the SARIF file first with `export_sarif(output_path=...)`.
+
+    Args:
+        sarif_path: Path to a SARIF file produced by `export_sarif`.
+        engagement_id: Numeric ID of the target DefectDojo engagement.
+        active: Mark imported findings as active.
+        verified: Mark imported findings as verified.
+    """
+    if not os.path.isfile(sarif_path):
+        return f"Error: SARIF file '{sarif_path}' does not exist."
+
+    try:
+        result = await _dd_upload(
+            sarif_path,
+            engagement_id,
+            active=active,
+            verified=verified,
+        )
+    except IntegrationError as e:
+        return f"DefectDojo upload failed: {e}"
+
+    test_id = result.get("test") or result.get("test_id")
+    return (
+        f"✅ Uploaded `{os.path.basename(sarif_path)}` to DefectDojo "
+        f"engagement {engagement_id}."
+        + (f" Test ID: {test_id}." if test_id else "")
+    )
+
+
+@mcp.tool()
+async def upload_to_github(
+    sarif_path: str,
+    repo: str,
+    commit_sha: str,
+    ref: str,
+) -> str:
+    """Upload a SARIF report to GitHub Code Scanning.
+
+    Requires a GITHUB_TOKEN environment variable with `security_events: write`
+    scope. Generate the SARIF file first with `export_sarif(output_path=...)`.
+
+    Args:
+        sarif_path: Path to a SARIF file produced by `export_sarif`.
+        repo: Repository in `owner/name` form.
+        commit_sha: Full SHA of the commit the results apply to.
+        ref: Fully qualified ref, e.g. `refs/heads/main`.
+    """
+    if not os.path.isfile(sarif_path):
+        return f"Error: SARIF file '{sarif_path}' does not exist."
+
+    try:
+        result = await _gh_upload(sarif_path, repo, commit_sha, ref)
+    except IntegrationError as e:
+        return f"GitHub upload failed: {e}"
+
+    url = result.get("url", "")
+    return (
+        f"✅ Uploaded `{os.path.basename(sarif_path)}` to GitHub Code Scanning "
+        f"for `{repo}` @ {commit_sha[:8]}."
+        + (f"\nProcessing status: {url}" if url else "")
+    )
+
+
+# ---------------------------------------------------------------------------
+# AI Patch Generation
+# ---------------------------------------------------------------------------
+@mcp.tool()
+async def generate_fix_prompt(
+    target_path: str,
+    finding_hash: str,
+    context_window: int = 15,
+) -> str:
+    """Build an LLM-ready prompt to fix a cached finding as a unified diff.
+
+    Recovers the finding (by hash) from the scan cache, extracts an expanded
+    window of the vulnerable source, and returns a prompt engineered to make
+    an LLM emit a strict unified diff. After generating the patch, apply it
+    with `apply_patch`.
+
+    Args:
+        target_path: Root of the scanned project (must have a `.sast-mcp-cache`).
+        finding_hash: Hash of the finding to remediate (shown in scan output).
+        context_window: Source lines to include before/after the finding.
+    """
+    if not os.path.isdir(target_path):
+        return f"Error: Target path '{target_path}' is not a valid directory."
+    if context_window < 0:
+        return "Error: context_window must be >= 0."
+
+    return build_patch_prompt(target_path, finding_hash, context_window)
+
+
+@mcp.tool()
+async def apply_patch(
+    target_path: str,
+    patch: str,
+    check_only: bool = False,
+) -> str:
+    """Apply an agent-generated unified diff to files under target_path.
+
+    Uses `git apply`, which refuses paths that escape the target directory.
+    Run with `check_only=True` first to verify the patch applies cleanly
+    before writing changes.
+
+    Args:
+        target_path: Directory the patch paths are relative to.
+        patch: The unified diff text to apply.
+        check_only: If True, validate without modifying any files.
+    """
+    if not os.path.isdir(target_path):
+        return f"Error: Target path '{target_path}' is not a valid directory."
+
+    success, detail = await apply_unified_diff(
+        target_path, patch, check_only=check_only, timeout=SCAN_TIMEOUT
+    )
+    if success:
+        return f"✅ {detail}"
+    return f"❌ Patch {'check' if check_only else 'apply'} failed:\n{detail}"
 
 
 def _parse_args() -> argparse.Namespace:

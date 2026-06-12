@@ -82,6 +82,8 @@ class CodeQLScanner(BaseScanner):
     that pattern-based scanners miss.
     """
 
+    name = "codeql"
+
     async def check_dependency(self) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -224,7 +226,7 @@ class CodeQLScanner(BaseScanner):
 
             # Read the SARIF output
             with open(sarif_path, encoding="utf-8") as f:
-                sarif_data = json.load(f)
+                sarif_data: dict = json.load(f)
 
             return sarif_data
 

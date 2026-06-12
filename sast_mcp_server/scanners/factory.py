@@ -7,9 +7,12 @@ from sast_mcp_server.scanners.base import BaseScanner
 from sast_mcp_server.scanners.bearer import BearerScanner
 from sast_mcp_server.scanners.checkov import CheckovScanner
 from sast_mcp_server.scanners.codeql import CodeQLScanner
+from sast_mcp_server.scanners.gitleaks import GitleaksScanner
 from sast_mcp_server.scanners.njsscan import NjsscanScanner
+from sast_mcp_server.scanners.osv_scanner import OsvScanner
 from sast_mcp_server.scanners.semgrep import SemgrepScanner
 from sast_mcp_server.scanners.trivy import TrivyScanner
+from sast_mcp_server.scanners.zap import ZapScanner
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +25,9 @@ _SCANNER_REGISTRY: dict[str, type[BaseScanner]] = {
     "trivy": TrivyScanner,
     "codeql": CodeQLScanner,
     "checkov": CheckovScanner,
+    "gitleaks": GitleaksScanner,
+    "osv-scanner": OsvScanner,
+    "zap": ZapScanner,
 }
 
 # Metadata for the list_scanners tool
@@ -60,9 +66,24 @@ SCANNER_INFO: dict[str, dict[str, str]] = {
         "install": "https://github.com/github/codeql-cli-binaries/releases",
     },
     "checkov": {
-        "description": "Infrastructure-as-Code policy scanner with 1000+ built-in checks",
-        "languages": "Terraform, Kubernetes, Docker, CloudFormation, Azure ARM, Helm",
+        "description": "Infrastructure-as-Code policy checks.",
+        "languages": "Terraform, CloudFormation, Kubernetes, Docker",
         "install": "pip install checkov",
+    },
+    "gitleaks": {
+        "description": "Deep secret scanning in git history.",
+        "languages": "All",
+        "install": "brew install gitleaks / wget https://github.com/gitleaks/gitleaks/releases/...",
+    },
+    "osv-scanner": {
+        "description": "Software Composition Analysis against OSV database.",
+        "languages": "Multiple (lockfiles, sboms)",
+        "install": "go install github.com/google/osv-scanner/cmd/osv-scanner@v1",
+    },
+    "zap": {
+        "description": "Dynamic Application Security Testing (DAST) via Docker.",
+        "languages": "RUNTIME",
+        "install": "docker pull ghcr.io/zaproxy/zaproxy:stable",
     },
 }
 

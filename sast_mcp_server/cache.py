@@ -210,6 +210,31 @@ class ScanCache:
 
         return results
 
+    def find_finding_by_hash(self, finding_hash: str) -> Finding | None:
+        """Search all cached scans for a finding with the given hash.
+
+        Used to recover full finding details (file, line, context) for a hash
+        that an agent surfaced from an earlier scan, without re-scanning.
+
+        Args:
+            finding_hash: The finding hash to look up.
+
+        Returns:
+            The first matching Finding, or None if no cached scan contains it.
+        """
+        if not os.path.exists(self.cache_dir):
+            return None
+
+        # Newest scans first so the freshest copy of a finding wins.
+        for filepath in sorted(glob(os.path.join(self.cache_dir, "*.json")), reverse=True):
+            scan = self._load_file(filepath)
+            if scan is None:
+                continue
+            for finding in scan.findings:
+                if finding.finding_hash == finding_hash:
+                    return finding
+        return None
+
     def compare(
         self, baseline: CachedScan, current_findings: list[Finding]
     ) -> ScanDiff:

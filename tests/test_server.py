@@ -6,15 +6,20 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from sast_mcp_server.integrations import IntegrationError
 from sast_mcp_server.models import ConfidenceLevel, Finding, SeverityLevel
 from sast_mcp_server.server import (
+    apply_patch,
     export_sarif,
+    generate_fix_prompt,
     ignore_vulnerability,
     list_ignored_vulnerabilities,
     list_scanners,
     scan_all,
     scan_vulnerabilities,
     unignore_vulnerability,
+    upload_to_defectdojo,
+    upload_to_github,
 )
 
 
@@ -447,3 +452,116 @@ class TestScanWithIgnored:
             assert "Visible_Issue" in result
             assert "Ignored_Issue" not in result
             assert "1 of 1" in result
+
+
+# --------------------------------------------------------------------------
+# v0.6.0: Dashboard Integration Tools
+# --------------------------------------------------------------------------
+class TestUploadTools:
+    @pytest.mark.asyncio
+    async def test_defectdojo_missing_file(self):
+        result = await upload_to_defectdojo("/nonexistent.sarif", engagement_id=1)
+        assert "does not exist" in result
+
+    @pytest.mark.asyncio
+    async def test_defectdojo_surfaces_integration_error(self):
+        with tempfile.NamedTemporaryFile(suffix=".sarif", delete=False) as tf:
+            tf.write(b"{}")
+            sarif_path = tf.name
+        try:
+            with patch(
+                "sast_mcp_server.server._dd_upload",
+                AsyncMock(side_effect=IntegrationError("not configured")),
+            ):
+                result = await upload_to_defectdojo(sarif_path, engagement_id=1)
+            assert "DefectDojo upload failed" in result
+            assert "not configured" in result
+        finally:
+            os.remove(sarif_path)
+
+    @pytest.mark.asyncio
+    async def test_defectdojo_success(self):
+        with tempfile.NamedTemporaryFile(suffix=".sarif", delete=False) as tf:
+            tf.write(b"{}")
+            sarif_path = tf.name
+        try:
+            with patch(
+                "sast_mcp_server.server._dd_upload",
+                AsyncMock(return_value={"test": 99}),
+            ):
+                result = await upload_to_defectdojo(sarif_path, engagement_id=5)
+            assert "✅" in result
+            assert "99" in result
+        finally:
+            os.remove(sarif_path)
+
+    @pytest.mark.asyncio
+    async def test_github_missing_file(self):
+        result = await upload_to_github(
+            "/nonexistent.sarif", "owner/repo", "abc", "refs/heads/main"
+        )
+        assert "does not exist" in result
+
+    @pytest.mark.asyncio
+    async def test_github_surfaces_integration_error(self):
+        with tempfile.NamedTemporaryFile(suffix=".sarif", delete=False) as tf:
+            tf.write(b"{}")
+            sarif_path = tf.name
+        try:
+            with patch(
+                "sast_mcp_server.server._gh_upload",
+                AsyncMock(side_effect=IntegrationError("Invalid repo 'x'")),
+            ):
+                result = await upload_to_github(
+                    sarif_path, "x", "abc", "refs/heads/main"
+                )
+            assert "GitHub upload failed" in result
+        finally:
+            os.remove(sarif_path)
+
+
+# --------------------------------------------------------------------------
+# v0.6.0: AI Patch Generation Tools
+# --------------------------------------------------------------------------
+class TestPatchTools:
+    @pytest.mark.asyncio
+    async def test_generate_fix_prompt_invalid_dir(self):
+        result = await generate_fix_prompt("/nonexistent/abc", "hash123")
+        assert "not a valid directory" in result
+
+    @pytest.mark.asyncio
+    async def test_generate_fix_prompt_negative_window(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = await generate_fix_prompt(temp_dir, "hash123", context_window=-1)
+        assert "context_window must be >= 0" in result
+
+    @pytest.mark.asyncio
+    async def test_generate_fix_prompt_unknown_hash(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = await generate_fix_prompt(temp_dir, "missinghash")
+        assert "No cached finding" in result
+
+    @pytest.mark.asyncio
+    async def test_apply_patch_invalid_dir(self):
+        result = await apply_patch("/nonexistent/abc", "some patch")
+        assert "not a valid directory" in result
+
+    @pytest.mark.asyncio
+    async def test_apply_patch_delegates_and_formats(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch(
+            "sast_mcp_server.server.apply_unified_diff",
+            AsyncMock(return_value=(True, "Patch applied successfully.")),
+        ):
+            result = await apply_patch(temp_dir, "--- a/x\n+++ b/x\n")
+        assert "✅" in result
+        assert "applied" in result
+
+    @pytest.mark.asyncio
+    async def test_apply_patch_failure_formats(self):
+        with tempfile.TemporaryDirectory() as temp_dir, patch(
+            "sast_mcp_server.server.apply_unified_diff",
+            AsyncMock(return_value=(False, "patch does not apply")),
+        ):
+            result = await apply_patch(temp_dir, "bad", check_only=True)
+        assert "❌" in result
+        assert "check failed" in result

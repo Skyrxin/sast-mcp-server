@@ -1674,10 +1674,11 @@ wheels = [
 
 [[package]]
 name = "sast-mcp-server"
-version = "0.4.0"
+version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },
+    { name = "httpx" },
     { name = "tree-sitter" },
     { name = "tree-sitter-javascript" },
 ]
@@ -1707,6 +1708,7 @@ typescript = [
 [package.metadata]
 requires-dist = [
     { name = "fastmcp", specifier = ">=2.0.0" },
+    { name = "httpx", specifier = ">=0.27.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.0" },
     { name = "pyjwt", marker = "extra == 'auth'", specifier = ">=2.0.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },

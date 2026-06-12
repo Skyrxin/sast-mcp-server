@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 class BanditScanner(BaseScanner):
     """Scanner integration for Bandit (Python security linter)."""
 
+    name = "bandit"
+
     async def check_dependency(self) -> None:
         try:
             proc = await asyncio.create_subprocess_exec(

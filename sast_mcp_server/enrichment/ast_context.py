@@ -43,7 +43,7 @@ def _get_ts_parser():
     if _ts_parser is not None:
         return _ts_parser
     try:
-        import tree_sitter_typescript as tsts
+        import tree_sitter_typescript as tsts  # type: ignore[import-not-found]
         from tree_sitter import Language, Parser
 
         ts_language = Language(tsts.language_typescript())

@@ -2,6 +2,43 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - 2026-06-12
+### Added
+- **DefectDojo integration**: New `upload_to_defectdojo` tool imports a SARIF
+  export into a DefectDojo engagement (`/api/v2/import-scan/`). Configured via
+  `DEFECTDOJO_URL` / `DEFECTDOJO_API_KEY` environment variables.
+- **GitHub Code Scanning integration**: New `upload_to_github` tool pushes a
+  gzipped+base64 SARIF report to `/repos/{owner}/{repo}/code-scanning/sarifs`.
+  Configured via the `GITHUB_TOKEN` environment variable.
+- **AI patch generation**: New `generate_fix_prompt` tool packages a cached
+  finding's vulnerable code and context into an LLM-ready prompt that asks for
+  a strict unified diff; the new `apply_patch` tool applies an agent-supplied
+  diff to disk via `git apply` (rejecting paths that escape the target).
+- **`integrations/` package** (`defectdojo.py`, `github.py`) and
+  **`enrichment/patch_prompt.py`** / **`enrichment/patch_apply.py`** modules.
+- `ScanCache.find_finding_by_hash()` to recover full finding details by hash.
+
+### Changed
+- Standardized a `name` class attribute on every scanner via `BaseScanner`,
+  replacing the inconsistent `name` property on the newer scanners.
+- Added `httpx` as an explicit runtime dependency.
+- The `fix_vulnerability` MCP prompt now drives the
+  `generate_fix_prompt` → `apply_patch` workflow.
+
+### Fixed
+- Resolved all `ruff` lint violations across the scanner modules so CI lint
+  passes again; cleaned up dead CVSS-parsing code in the OSV scanner and gave
+  it an honest `database_specific.severity` mapping.
+- Aligned scanner `scan()` signatures with the base class
+  (`modified_files: set[str] | None`), fixing Liskov/type violations.
+- Eliminated `coroutine was never awaited` warnings in the scanner test suite.
+
+## [0.5.0] - 2026-06-12
+### Added
+- **Gitleaks Integration**: Deep secret scanning across entire git histories to detect leaked API keys and tokens from past commits.
+- **OSV-Scanner Integration**: Advanced Software Composition Analysis (SCA) mapped to the Google OSV database.
+- **OWASP ZAP Integration (DAST)**: Dynamic Application Security Testing capability via Docker Compose orchestration (`run_active_scan` tool).
+
 ## [0.4.0] - 2026-06-11
 ### Added
 - **Streamable HTTP Transport**: Added `--transport streamable-http` for production remote deployments (MCP 2026 standard).
