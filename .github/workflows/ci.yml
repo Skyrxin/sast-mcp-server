@@ -80,8 +80,27 @@ jobs:
         with:
           python-version: "3.12"
       - name: Extract release notes from CHANGELOG
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          python scripts/extract_changelog.py "${GITHUB_REF_NAME}" --check > RELEASE_NOTES.md
+          python - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          version = os.environ["TAG"].lstrip("vV").strip()
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              r"^##\s*\[" + re.escape(version) + r"\].*?$(.*?)(?=^##\s|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(text)
+          if not match:
+              sys.stderr.write(f"No CHANGELOG section found for version '{version}'.\n")
+              raise SystemExit(1)
+          Path("RELEASE_NOTES.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
+          PY
           echo "----- release notes -----"
           cat RELEASE_NOTES.md
       - name: Create GitHub Release
