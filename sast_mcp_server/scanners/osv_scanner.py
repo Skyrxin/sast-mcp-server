@@ -6,6 +6,7 @@ import logging
 import os
 from typing import Any
 
+from sast_mcp_server.enrichment.metadata import join_values
 from sast_mcp_server.models import ConfidenceLevel, Finding, SeverityLevel, meets_severity_threshold
 from sast_mcp_server.scanners.base import BaseScanner
 
@@ -20,6 +21,7 @@ class OsvScanner(BaseScanner):
     """
 
     name = "osv-scanner"
+    version_command = ["osv-scanner", "--version"]
 
     async def check_dependency(self) -> None:
         """Check if osv-scanner is installed and available in the system PATH."""
@@ -158,9 +160,56 @@ class OsvScanner(BaseScanner):
             confidence=ConfidenceLevel.HIGH,  # OSV matches are generally high confidence
             context=context,
             finding_hash=self.generate_hash(source_file, title, context),
+            cwe=join_values(vuln.get("database_specific", {}).get("cwe_ids")),
+            cvss_vector=self._extract_cvss_vector(vuln),
+            references=self._extract_references(vuln, vuln_id, aliases),
+            remediation=self._extract_remediation(vuln, pkg_name),
         )
 
         return finding
+
+    @staticmethod
+    def _extract_cvss_vector(vuln: dict[str, Any]) -> str:
+        """Return the first CVSS vector string from the OSV ``severity`` array."""
+        for entry in vuln.get("severity", []):
+            score = entry.get("score", "")
+            if isinstance(score, str) and score.upper().startswith("CVSS"):
+                return score
+        return ""
+
+    @staticmethod
+    def _extract_references(
+        vuln: dict[str, Any], vuln_id: str, aliases: list[str]
+    ) -> list[str]:
+        """Collect advisory/CVE reference URLs for the vulnerability."""
+        refs = [f"https://osv.dev/vulnerability/{vuln_id}"]
+        for ref in vuln.get("references", []):
+            url = ref.get("url") if isinstance(ref, dict) else None
+            if url:
+                refs.append(url)
+        # Surface CVE aliases as nvd.nist.gov links for quick lookup.
+        for alias in aliases:
+            if alias.upper().startswith("CVE-"):
+                refs.append(f"https://nvd.nist.gov/vuln/detail/{alias}")
+        # De-duplicate while preserving order.
+        seen: set[str] = set()
+        unique: list[str] = []
+        for r in refs:
+            if r not in seen:
+                seen.add(r)
+                unique.append(r)
+        return unique
+
+    @staticmethod
+    def _extract_remediation(vuln: dict[str, Any], pkg_name: str) -> str:
+        """Build an upgrade hint from the first fixed version in the advisory."""
+        for affected in vuln.get("affected", []):
+            for rng in affected.get("ranges", []):
+                for event in rng.get("events", []):
+                    fixed = event.get("fixed")
+                    if fixed:
+                        return f"Upgrade {pkg_name} to {fixed} or later."
+        return ""
 
     def _derive_severity(self, vuln: dict[str, Any]) -> SeverityLevel:
         """Derive a severity level for an OSV vulnerability.

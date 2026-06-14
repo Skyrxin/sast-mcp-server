@@ -57,6 +57,20 @@ class Finding:
     language: str = ""
     data_flow: list[DataFlowStep] = field(default_factory=list)
 
+    # --- Enterprise reporting metadata (optional, populated when available) ---
+    #: CWE identifier(s), e.g. "CWE-89". Free-form to allow scanner-native values.
+    cwe: str = ""
+    #: Numeric CVSS base score (0.0-10.0) when the scanner provides one.
+    cvss_score: float | None = None
+    #: CVSS vector string, e.g. "CVSS:3.1/AV:N/AC:L/...".
+    cvss_vector: str = ""
+    #: OWASP category, e.g. "A03:2021-Injection".
+    owasp_category: str = ""
+    #: Reference URLs (advisories, CVE pages, rule docs).
+    references: list[str] = field(default_factory=list)
+    #: Human-readable remediation guidance or fixed-version hint.
+    remediation: str = ""
+
     def to_dict(self) -> dict:
         """Serialize to a plain dict for MCP output formatting."""
         result = {
@@ -77,6 +91,19 @@ class Finding:
                 {"file": s.file, "line": s.line, "code_snippet": s.code_snippet}
                 for s in self.data_flow
             ]
+        # Only emit metadata fields that carry information, to keep output lean.
+        if self.cwe:
+            result["cwe"] = self.cwe
+        if self.cvss_score is not None:
+            result["cvss_score"] = self.cvss_score
+        if self.cvss_vector:
+            result["cvss_vector"] = self.cvss_vector
+        if self.owasp_category:
+            result["owasp_category"] = self.owasp_category
+        if self.references:
+            result["references"] = list(self.references)
+        if self.remediation:
+            result["remediation"] = self.remediation
         return result
 
 

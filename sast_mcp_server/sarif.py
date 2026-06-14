@@ -55,16 +55,18 @@ def findings_to_sarif(
     Returns:
         A dict representing a valid SARIF 2.1.0 JSON document.
     """
-    # Collect unique rules
+    # Collect unique rules and the CWE taxonomy referenced across findings.
     rules_map: dict[str, dict] = {}
     sarif_results = []
+    cwe_taxa: dict[str, dict] = {}
 
     for finding in findings:
         rule_id = finding.title
+        cwe_ids = _parse_cwe_ids(finding.cwe)
 
         # Build rule entry if not seen before
         if rule_id not in rules_map:
-            rules_map[rule_id] = {
+            rule_entry: dict = {
                 "id": rule_id,
                 "shortDescription": {"text": rule_id},
                 "defaultConfiguration": {
@@ -74,9 +76,42 @@ def findings_to_sarif(
                 },
             }
             if finding.message:
-                rules_map[rule_id]["fullDescription"] = {"text": finding.message}
+                rule_entry["fullDescription"] = {"text": finding.message}
+
+            # Rule-level properties consumed by dashboards (GitHub etc.).
+            rule_props: dict = {}
+            tags = list(cwe_ids)
+            if finding.owasp_category:
+                tags.append(finding.owasp_category)
+            if tags:
+                rule_props["tags"] = tags
+            if finding.cvss_score is not None:
+                # GitHub Code Scanning ranks findings by this string.
+                rule_props["security-severity"] = str(finding.cvss_score)
+            if rule_props:
+                rule_entry["properties"] = rule_props
+            if finding.references:
+                rule_entry["helpUri"] = finding.references[0]
+            rules_map[rule_id] = rule_entry
 
         # Build SARIF result
+        result_props: dict = {
+            "scanner": finding.scanner,
+            "confidence": finding.confidence.value,
+        }
+        if finding.cwe:
+            result_props["cwe"] = finding.cwe
+        if finding.owasp_category:
+            result_props["owasp"] = finding.owasp_category
+        if finding.cvss_score is not None:
+            result_props["cvss_score"] = finding.cvss_score
+        if finding.cvss_vector:
+            result_props["cvss_vector"] = finding.cvss_vector
+        if finding.references:
+            result_props["references"] = list(finding.references)
+        if finding.remediation:
+            result_props["remediation"] = finding.remediation
+
         sarif_result: dict = {
             "ruleId": rule_id,
             "level": _SEVERITY_TO_SARIF_LEVEL.get(finding.severity, "warning"),
@@ -97,11 +132,16 @@ def findings_to_sarif(
             "fingerprints": {
                 "primaryLocationHash": finding.finding_hash,
             },
-            "properties": {
-                "scanner": finding.scanner,
-                "confidence": finding.confidence.value,
-            },
+            "properties": result_props,
         }
+
+        # Reference CWE taxa (and register them in the run taxonomy).
+        if cwe_ids:
+            sarif_result["taxa"] = [
+                {"id": cid, "toolComponent": {"name": "CWE"}} for cid in cwe_ids
+            ]
+            for cid in cwe_ids:
+                cwe_taxa.setdefault(cid, {"id": cid})
 
         # Add code flows for data flow traces
         if finding.data_flow:
@@ -134,25 +174,55 @@ def findings_to_sarif(
         sarif_results.append(sarif_result)
 
     # Build the SARIF document
-    sarif_doc = {
-        "$schema": SARIF_SCHEMA,
-        "version": SARIF_VERSION,
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": f"sast-mcp-server ({scanner_name})",
-                        "version": version,
-                        "informationUri": "https://github.com/abdellah/sast-mcp-server",
-                        "rules": list(rules_map.values()),
-                    }
-                },
-                "results": sarif_results,
+    run: dict = {
+        "tool": {
+            "driver": {
+                "name": f"sast-mcp-server ({scanner_name})",
+                "version": version,
+                "informationUri": "https://github.com/abdellah/sast-mcp-server",
+                "rules": list(rules_map.values()),
             }
-        ],
+        },
+        "results": sarif_results,
     }
 
-    return sarif_doc
+    # Emit a CWE taxonomy when any finding carried a CWE id.
+    if cwe_taxa:
+        run["taxonomies"] = [
+            {
+                "name": "CWE",
+                "organization": "MITRE",
+                "shortDescription": {"text": "Common Weakness Enumeration"},
+                "taxa": list(cwe_taxa.values()),
+            }
+        ]
+
+    return {
+        "$schema": SARIF_SCHEMA,
+        "version": SARIF_VERSION,
+        "runs": [run],
+    }
+
+
+def _parse_cwe_ids(cwe: str) -> list[str]:
+    """Normalize a free-form CWE string into canonical ``CWE-<n>`` ids."""
+    if not cwe:
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for token in cwe.replace(";", ",").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        # Accept "CWE-89", "89", or "CWE-89: SQL Injection".
+        head = token.split(":", 1)[0].strip().upper()
+        digits = "".join(ch for ch in head if ch.isdigit())
+        if digits:
+            canonical = f"CWE-{digits}"
+            if canonical not in seen:
+                seen.add(canonical)
+                ids.append(canonical)
+    return ids
 
 
 def parse_sarif(sarif_data: dict, scanner_name: str = "codeql") -> list[Finding]:
@@ -243,6 +313,10 @@ def parse_sarif(sarif_data: dict, scanner_name: str = "codeql") -> list[Finding]
             if "primaryLocationHash" in fingerprints:
                 finding_hash = fingerprints["primaryLocationHash"]
 
+            cvss_score = properties.get("cvss_score")
+            if not isinstance(cvss_score, (int, float)):
+                cvss_score = None
+
             findings.append(
                 Finding(
                     scanner=scanner_name,
@@ -259,6 +333,14 @@ def parse_sarif(sarif_data: dict, scanner_name: str = "codeql") -> list[Finding]
                     language=language,
                     finding_hash=finding_hash,
                     data_flow=data_flow,
+                    cwe=str(properties.get("cwe", "")),
+                    cvss_score=float(cvss_score) if cvss_score is not None else None,
+                    cvss_vector=str(properties.get("cvss_vector", "")),
+                    owasp_category=str(properties.get("owasp", "")),
+                    references=list(properties.get("references", []))
+                    if isinstance(properties.get("references"), list)
+                    else [],
+                    remediation=str(properties.get("remediation", "")),
                 )
             )
 

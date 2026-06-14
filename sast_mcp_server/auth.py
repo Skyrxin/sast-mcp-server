@@ -11,10 +11,11 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 import time
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from dataclasses import dataclass, field
+
+from sast_mcp_server.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +61,9 @@ class AuthProvider:
     """
 
     def __init__(self):
-        self.api_key = os.environ.get("SAST_MCP_API_KEY", "").strip()
-        self.jwt_secret = os.environ.get("SAST_MCP_JWT_SECRET", "").strip()
+        _settings = get_settings()
+        self.api_key = _settings.api_key
+        self.jwt_secret = _settings.jwt_secret
         self.auth_enabled = bool(self.api_key or self.jwt_secret)
 
         if self.jwt_secret:
@@ -177,6 +179,42 @@ class AuthProvider:
 
 class AuthError(Exception):
     """Raised when authentication fails."""
+
+
+def authorize(
+    provider: "AuthProvider", token: str | None, required_scope: str
+) -> AuthContext:
+    """Validate a token and confirm it grants ``required_scope``.
+
+    When auth is disabled (local stdio trust model) this returns an anonymous
+    context with all scopes. Otherwise the token must be present, valid,
+    unexpired, and carry the required scope (or ``admin``).
+
+    Args:
+        provider: The configured :class:`AuthProvider`.
+        token: The bearer token presented by the caller, or ``None``.
+        required_scope: The scope the operation requires.
+
+    Returns:
+        The validated :class:`AuthContext`.
+
+    Raises:
+        AuthError: If the token is missing, invalid, expired, or under-scoped.
+    """
+    if not provider.auth_enabled:
+        return AuthContext(
+            user_id="anonymous", scopes=ALL_SCOPES.copy(), auth_method="none"
+        )
+
+    if not token:
+        raise AuthError("Missing bearer token")
+
+    ctx = provider.validate_token(token)
+    if ctx.is_expired:
+        raise AuthError("Token has expired")
+    if not ctx.has_scope(required_scope):
+        raise AuthError(f"Token lacks required scope '{required_scope}'")
+    return ctx
 
 
 def create_jwt(

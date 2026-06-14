@@ -22,6 +22,7 @@ class BearerScanner(BaseScanner):
     """Scanner integration for Bearer (multi-language SAST)."""
 
     name = "bearer"
+    version_command = ["bearer", "version"]
 
     async def check_dependency(self) -> None:
         try:

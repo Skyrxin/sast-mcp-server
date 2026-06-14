@@ -22,6 +22,7 @@ class BanditScanner(BaseScanner):
     """Scanner integration for Bandit (Python security linter)."""
 
     name = "bandit"
+    version_command = [sys.executable, "-m", "bandit", "--version"]
 
     async def check_dependency(self) -> None:
         try:
@@ -101,6 +102,20 @@ class BanditScanner(BaseScanner):
             )
 
             title = result.get("test_name", "Unknown")
+
+            # Bandit reports CWE as {"id": 89, "link": "..."} and a more_info URL.
+            cwe = ""
+            references = []
+            issue_cwe = result.get("issue_cwe")
+            if isinstance(issue_cwe, dict):
+                cwe_id = issue_cwe.get("id")
+                if cwe_id is not None:
+                    cwe = f"CWE-{cwe_id}"
+                if issue_cwe.get("link"):
+                    references.append(issue_cwe["link"])
+            if result.get("more_info"):
+                references.append(result["more_info"])
+
             results.append(
                 Finding(
                     scanner="bandit",
@@ -118,6 +133,8 @@ class BanditScanner(BaseScanner):
                     context=context_code,
                     language="python",
                     finding_hash=self.generate_hash(file_path, title, context_code),
+                    cwe=cwe,
+                    references=references,
                 )
             )
 

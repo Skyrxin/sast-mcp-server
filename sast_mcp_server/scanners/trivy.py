@@ -5,6 +5,7 @@ import json
 import logging
 
 from sast_mcp_server.enrichment.ast_context import get_function_context
+from sast_mcp_server.enrichment.metadata import join_values, to_str_list
 from sast_mcp_server.models import (
     ConfidenceLevel,
     Finding,
@@ -68,6 +69,7 @@ class TrivyScanner(BaseScanner):
     """
 
     name = "trivy"
+    version_command = ["trivy", "--version"]
 
     async def check_dependency(self) -> None:
         try:
@@ -197,6 +199,17 @@ class TrivyScanner(BaseScanner):
         if installed != "?" or fixed != "N/A":
             message += f" [Installed: {installed}, Fixed: {fixed}]"
 
+        cvss_score, cvss_vector = self._extract_cvss(vuln)
+        references = to_str_list(vuln.get("References"))
+        primary_url = vuln.get("PrimaryURL")
+        if primary_url and primary_url not in references:
+            references.insert(0, primary_url)
+        remediation = (
+            f"Upgrade {pkg_name} to {fixed} or later."
+            if fixed and fixed != "N/A"
+            else ""
+        )
+
         return Finding(
             scanner="trivy",
             title=title,
@@ -211,6 +224,11 @@ class TrivyScanner(BaseScanner):
             context=f"Package: {pkg_name}@{installed} (fix: {fixed})",
             language=self._detect_language(target_file),
             finding_hash=self.generate_hash(target_file, title, pkg_name),
+            cwe=join_values(vuln.get("CweIDs")),
+            cvss_score=cvss_score,
+            cvss_vector=cvss_vector,
+            references=references,
+            remediation=remediation,
         )
 
     def _parse_secret(
@@ -324,7 +342,37 @@ class TrivyScanner(BaseScanner):
             context=context,
             language=self._detect_language(target_file),
             finding_hash=self.generate_hash(target_file, title, context),
+            references=to_str_list(misconfig.get("References")),
+            remediation=resolution,
         )
+
+    @staticmethod
+    def _extract_cvss(vuln: dict) -> tuple[float | None, str]:
+        """Pull a CVSS v3 score + vector from Trivy's per-source CVSS map.
+
+        Prefers the NVD source, then falls back to whichever source provides a
+        v3 score/vector first.
+        """
+        cvss_map = vuln.get("CVSS")
+        if not isinstance(cvss_map, dict):
+            return None, ""
+        ordered = []
+        if "nvd" in cvss_map:
+            ordered.append(cvss_map["nvd"])
+        ordered.extend(v for k, v in cvss_map.items() if k != "nvd")
+
+        score: float | None = None
+        vector = ""
+        for entry in ordered:
+            if not isinstance(entry, dict):
+                continue
+            if score is None and isinstance(entry.get("V3Score"), (int, float)):
+                score = float(entry["V3Score"])
+            if not vector and isinstance(entry.get("V3Vector"), str):
+                vector = entry["V3Vector"]
+            if score is not None and vector:
+                break
+        return score, vector
 
     @staticmethod
     def _detect_language(file_path: str) -> str:

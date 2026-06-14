@@ -12,14 +12,30 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from glob import glob
 
+from sast_mcp_server.config import get_settings
 from sast_mcp_server.models import Finding, SeverityLevel
 
 logger = logging.getLogger(__name__)
 
-# Default cache TTL: 24 hours
-DEFAULT_CACHE_TTL = int(os.environ.get("SAST_MCP_CACHE_TTL", "86400"))
+# Default cache TTL: 24 hours (from validated central config)
+DEFAULT_CACHE_TTL = get_settings().cache_ttl
+
+# Max number of non-tagged (timestamped) scans to retain (0 = unlimited).
+DEFAULT_CACHE_MAX_SCANS = get_settings().cache_max_scans
 
 CACHE_DIR_NAME = ".sast-mcp-cache"
+
+
+def _atomic_write_json(path: str, data: dict) -> None:
+    """Write JSON to ``path`` atomically (temp file + os.replace).
+
+    Prevents readers from observing a half-written cache file when scans run
+    concurrently against the same project.
+    """
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
 
 
 @dataclass
@@ -118,10 +134,9 @@ class ScanCache:
             "findings": [f.to_dict() for f in findings],
         }
 
-        # Always save timestamped file
+        # Always save timestamped file (atomically)
         ts_file = os.path.join(self.cache_dir, f"{cache_id}.json")
-        with open(ts_file, "w", encoding="utf-8") as f:
-            json.dump(scan_data, f, indent=2)
+        _atomic_write_json(ts_file, scan_data)
         logger.info("Cached scan %s (%d findings)", cache_id, len(findings))
 
         # If tagged, also save/overwrite the tag file
@@ -129,11 +144,44 @@ class ScanCache:
             tag_file = os.path.join(
                 self.cache_dir, f"{scanner_name}_tag_{tag}.json"
             )
-            with open(tag_file, "w", encoding="utf-8") as f:
-                json.dump(scan_data, f, indent=2)
+            _atomic_write_json(tag_file, scan_data)
             logger.info("Saved baseline tag '%s' for %s", tag, scanner_name)
 
+        # Opportunistically keep the cache directory bounded.
+        self.cleanup_expired()
+        self.enforce_max_scans()
+
         return cache_id
+
+    def enforce_max_scans(self, max_scans: int = DEFAULT_CACHE_MAX_SCANS) -> int:
+        """Prune oldest non-tagged scans so at most ``max_scans`` remain.
+
+        Tagged baselines are never pruned. ``max_scans <= 0`` disables the cap.
+
+        Returns:
+            Number of files removed.
+        """
+        if max_scans <= 0 or not os.path.exists(self.cache_dir):
+            return 0
+
+        # Newest first; tagged baselines are exempt.
+        timestamped = [
+            fp
+            for fp in glob(os.path.join(self.cache_dir, "*.json"))
+            if "_tag_" not in os.path.basename(fp)
+        ]
+        timestamped.sort(key=os.path.getmtime, reverse=True)
+
+        removed = 0
+        for filepath in timestamped[max_scans:]:
+            try:
+                os.remove(filepath)
+                removed += 1
+            except OSError as e:
+                logger.warning("Could not prune %s: %s", filepath, e)
+        if removed:
+            logger.info("Pruned %d cache files over the %d cap", removed, max_scans)
+        return removed
 
     def load_latest(self, scanner_name: str) -> CachedScan | None:
         """Load the most recent cached scan for a scanner.
@@ -349,6 +397,12 @@ class ScanCache:
                         context=fd.get("context", ""),
                         finding_hash=fd.get("finding_hash", ""),
                         language=fd.get("language", ""),
+                        cwe=fd.get("cwe", ""),
+                        cvss_score=fd.get("cvss_score"),
+                        cvss_vector=fd.get("cvss_vector", ""),
+                        owasp_category=fd.get("owasp_category", ""),
+                        references=fd.get("references", []),
+                        remediation=fd.get("remediation", ""),
                     )
                 )
             except (ValueError, KeyError) as e:

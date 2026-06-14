@@ -37,6 +37,7 @@ class CheckovScanner(BaseScanner):
     """
 
     name = "checkov"
+    version_command = ["checkov", "--version"]
 
     async def check_dependency(self) -> None:
         try:
@@ -199,6 +200,10 @@ class CheckovScanner(BaseScanner):
             context=context_code,
             language=self._detect_language(file_path),
             finding_hash=self.generate_hash(file_path, title, context_code),
+            references=[guideline] if guideline else [],
+            remediation=(
+                f"See remediation guidance: {guideline}" if guideline else ""
+            ),
         )
 
     @staticmethod

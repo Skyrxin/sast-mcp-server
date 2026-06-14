@@ -11,8 +11,16 @@ from sast_mcp_server.cache import ScanCache
 from sast_mcp_server.enrichment.patch_apply import apply_unified_diff
 from sast_mcp_server.enrichment.patch_prompt import build_patch_prompt
 from sast_mcp_server.integrations import IntegrationError
+from sast_mcp_server.integrations._http import post_with_retry
 from sast_mcp_server.integrations.defectdojo import upload_to_defectdojo
-from sast_mcp_server.integrations.github import upload_to_github
+from sast_mcp_server.integrations.github import (
+    comment_on_pull_request,
+    upload_to_github,
+)
+from sast_mcp_server.integrations.gitlab import comment_on_merge_request
+from sast_mcp_server.integrations.jira import create_jira_issue
+from sast_mcp_server.integrations.slack import notify_slack
+from sast_mcp_server.integrations.teams import notify_teams
 from sast_mcp_server.models import ConfidenceLevel, Finding, SeverityLevel
 from sast_mcp_server.scanners.base import BaseScanner
 
@@ -61,7 +69,7 @@ class TestDefectDojo:
 
         factory, post = _mock_async_client(201, {"test": 42})
         with patch(
-            "sast_mcp_server.integrations.defectdojo.httpx.AsyncClient", factory
+            "sast_mcp_server.integrations._http.httpx.AsyncClient", factory
         ):
             result = await upload_to_defectdojo(sarif_path, engagement_id=7)
 
@@ -82,7 +90,7 @@ class TestDefectDojo:
 
         factory, _ = _mock_async_client(400, {"detail": "bad engagement"})
         with patch(
-            "sast_mcp_server.integrations.defectdojo.httpx.AsyncClient", factory
+            "sast_mcp_server.integrations._http.httpx.AsyncClient", factory
         ), pytest.raises(IntegrationError, match="400"):
             await upload_to_defectdojo(sarif_path, engagement_id=999)
 
@@ -123,7 +131,7 @@ class TestGitHub:
 
         factory, post = _mock_async_client(202, {"id": 1, "url": "https://api/x"})
         with patch(
-            "sast_mcp_server.integrations.github.httpx.AsyncClient", factory
+            "sast_mcp_server.integrations._http.httpx.AsyncClient", factory
         ):
             result = await upload_to_github(
                 sarif_path, "owner/repo", "deadbeefcafe", "refs/heads/main"
@@ -145,7 +153,7 @@ class TestGitHub:
         sarif_path = _write_sarif(tmp_path)
         factory, _ = _mock_async_client(403, {"message": "forbidden"})
         with patch(
-            "sast_mcp_server.integrations.github.httpx.AsyncClient", factory
+            "sast_mcp_server.integrations._http.httpx.AsyncClient", factory
         ), pytest.raises(IntegrationError, match="403"):
             await upload_to_github(sarif_path, "owner/repo", "abc", "refs/heads/main")
 
@@ -261,3 +269,141 @@ class TestApplyPatch:
             )
         assert success is False
         assert "does not apply" in detail
+
+
+# --------------------------------------------------------------------------
+# v0.7.0 integrations
+# --------------------------------------------------------------------------
+class TestGitLab:
+    @pytest.mark.asyncio
+    async def test_missing_token_raises(self, monkeypatch):
+        monkeypatch.delenv("GITLAB_TOKEN", raising=False)
+        with pytest.raises(IntegrationError, match="not configured"):
+            await comment_on_merge_request("group/proj", 3, "hi")
+
+    @pytest.mark.asyncio
+    async def test_comment_posts_note(self, monkeypatch):
+        monkeypatch.setenv("GITLAB_TOKEN", "glpat")
+        factory, post = _mock_async_client(201, {"id": 5})
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory):
+            result = await comment_on_merge_request("group/proj", 7, "summary")
+        assert result["id"] == 5
+        args, kwargs = post.call_args
+        assert args[0].endswith("/merge_requests/7/notes")
+        assert kwargs["headers"]["PRIVATE-TOKEN"] == "glpat"
+        assert kwargs["json"]["body"] == "summary"
+
+
+class TestGitHubPrComment:
+    @pytest.mark.asyncio
+    async def test_comment(self, monkeypatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp")
+        factory, post = _mock_async_client(201, {"id": 9, "html_url": "https://gh/c/9"})
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory):
+            result = await comment_on_pull_request("owner/repo", 12, "body")
+        assert result["id"] == 9
+        args, kwargs = post.call_args
+        assert args[0].endswith("/repos/owner/repo/issues/12/comments")
+        assert kwargs["json"]["body"] == "body"
+
+
+class TestSlackTeams:
+    @pytest.mark.asyncio
+    async def test_slack_missing_webhook(self, monkeypatch):
+        monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+        with pytest.raises(IntegrationError, match="not configured"):
+            await notify_slack("hi")
+
+    @pytest.mark.asyncio
+    async def test_slack_posts(self, monkeypatch):
+        monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/x")
+        factory, post = _mock_async_client(200, {})
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory):
+            await notify_slack("alert")
+        args, kwargs = post.call_args
+        assert args[0] == "https://hooks.slack.com/x"
+        assert kwargs["json"]["text"] == "alert"
+
+    @pytest.mark.asyncio
+    async def test_teams_posts_card(self, monkeypatch):
+        monkeypatch.setenv("TEAMS_WEBHOOK_URL", "https://teams/x")
+        factory, post = _mock_async_client(200, {})
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory):
+            await notify_teams("alert", title="T")
+        _, kwargs = post.call_args
+        assert kwargs["json"]["@type"] == "MessageCard"
+        assert kwargs["json"]["text"] == "alert"
+
+
+class TestJira:
+    @pytest.mark.asyncio
+    async def test_missing_config(self, monkeypatch):
+        for var in ("JIRA_URL", "JIRA_EMAIL", "JIRA_API_TOKEN"):
+            monkeypatch.delenv(var, raising=False)
+        with pytest.raises(IntegrationError, match="not configured"):
+            await create_jira_issue("SEC", "s", "d")
+
+    @pytest.mark.asyncio
+    async def test_creates_issue(self, monkeypatch):
+        monkeypatch.setenv("JIRA_URL", "https://x.atlassian.net")
+        monkeypatch.setenv("JIRA_EMAIL", "me@x.com")
+        monkeypatch.setenv("JIRA_API_TOKEN", "tok")
+        factory, post = _mock_async_client(201, {"key": "SEC-1"})
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory):
+            result = await create_jira_issue("SEC", "Summary", "Desc")
+        assert result["key"] == "SEC-1"
+        args, kwargs = post.call_args
+        assert args[0].endswith("/rest/api/3/issue")
+        assert kwargs["headers"]["Authorization"].startswith("Basic ")
+        assert kwargs["json"]["fields"]["project"]["key"] == "SEC"
+
+
+# --------------------------------------------------------------------------
+# Shared HTTP retry/backoff
+# --------------------------------------------------------------------------
+def _multi_response_client(statuses):
+    """Build a client whose post() yields the given status codes in order."""
+    responses = []
+    for code in statuses:
+        r = MagicMock()
+        r.status_code = code
+        r.json.return_value = {"ok": code < 400}
+        r.text = ""
+        responses.append(r)
+    post = AsyncMock(side_effect=responses)
+    client = AsyncMock()
+    client.post = post
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    return MagicMock(return_value=client), post
+
+
+class TestRetry:
+    @pytest.mark.asyncio
+    async def test_retries_then_succeeds(self):
+        factory, post = _multi_response_client([503, 503, 200])
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory), \
+                patch("asyncio.sleep", new=AsyncMock()):
+            resp = await post_with_retry(
+                "https://x", service="Test", retries=3
+            )
+        assert resp.status_code == 200
+        assert post.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_4xx_not_retried(self):
+        factory, post = _multi_response_client([400, 200])
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory), \
+                patch("asyncio.sleep", new=AsyncMock()), \
+                pytest.raises(IntegrationError, match="400"):
+            await post_with_retry("https://x", service="Test", retries=3)
+        assert post.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_exhausts_retries(self):
+        factory, post = _multi_response_client([503, 503, 503])
+        with patch("sast_mcp_server.integrations._http.httpx.AsyncClient", factory), \
+                patch("asyncio.sleep", new=AsyncMock()), \
+                pytest.raises(IntegrationError):
+            await post_with_retry("https://x", service="Test", retries=2)
+        assert post.call_count == 3  # initial + 2 retries

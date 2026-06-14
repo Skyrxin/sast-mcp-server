@@ -11,9 +11,8 @@ Configuration is read from the environment:
 import logging
 import os
 
-import httpx
-
 from sast_mcp_server.integrations import IntegrationError
+from sast_mcp_server.integrations._http import post_with_retry, response_json
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +21,6 @@ DEFECTDOJO_API_KEY_ENV = "DEFECTDOJO_API_KEY"
 
 # DefectDojo natively understands the SARIF scan type.
 DEFAULT_SCAN_TYPE = "SARIF"
-DEFAULT_TIMEOUT = 60.0
 
 
 async def upload_to_defectdojo(
@@ -31,7 +29,6 @@ async def upload_to_defectdojo(
     scan_type: str = DEFAULT_SCAN_TYPE,
     active: bool = True,
     verified: bool = False,
-    timeout: float = DEFAULT_TIMEOUT,
 ) -> dict:
     """Import a SARIF report into a DefectDojo engagement.
 
@@ -41,7 +38,6 @@ async def upload_to_defectdojo(
         scan_type: DefectDojo scan type. Defaults to ``"SARIF"``.
         active: Whether imported findings are marked active.
         verified: Whether imported findings are marked verified.
-        timeout: HTTP timeout in seconds.
 
     Returns:
         The parsed JSON response from DefectDojo.
@@ -79,19 +75,7 @@ async def upload_to_defectdojo(
     }
 
     logger.info("Uploading SARIF to DefectDojo engagement %s", engagement_id)
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(endpoint, headers=headers, data=data, files=files)
-    except httpx.HTTPError as err:
-        raise IntegrationError(f"DefectDojo request failed: {err}") from err
-
-    if resp.status_code >= 400:
-        raise IntegrationError(
-            f"DefectDojo returned {resp.status_code}: {resp.text[:500]}"
-        )
-
-    try:
-        data = resp.json()
-    except ValueError:
-        return {"status_code": resp.status_code, "text": resp.text}
-    return data if isinstance(data, dict) else {"response": data}
+    resp = await post_with_retry(
+        endpoint, service="DefectDojo", headers=headers, data=data, files=files
+    )
+    return response_json(resp)

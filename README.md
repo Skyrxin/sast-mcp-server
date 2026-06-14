@@ -286,6 +286,70 @@ the target directory are rejected).
 | `patch` | string | *required* | The unified diff text to apply |
 | `check_only` | bool | `false` | Validate without modifying files |
 
+### `evaluate_policy`
+Run all scanners and return an explicit **PASS/FAIL** verdict for CI gating.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Path to scan |
+| `max_critical` | int | `0` | Max allowed CRITICAL (−1 = unlimited) |
+| `max_high` | int | `-1` | Max allowed HIGH (−1 = unlimited) |
+| `max_medium` | int | `-1` | Max allowed MEDIUM (−1 = unlimited) |
+| `fail_on_new` | bool | `false` | Fail if findings are new vs. a `scan_all` baseline |
+| `baseline_tag` | string | `"latest"` | Baseline tag used when `fail_on_new` |
+| `output_format` | string | `"markdown"` | `markdown` or `json` |
+
+### `export_sbom`
+Run all scanners and export a CycloneDX 1.5 SBOM / vulnerability report.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Path to scan |
+| `output_path` | string | `""` | File to write (empty = return inline) |
+| `min_severity` | string | `"LOW"` | Minimum severity to include |
+| `sca_only` | bool | `true` | Only dependency (SCA) findings; `false` = all |
+
+### `generate_report`
+Run all scanners and render a standalone HTML executive security report.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Path to scan |
+| `output_path` | string | `""` | File to write (empty = return inline) |
+| `min_severity` | string | `"LOW"` | Minimum severity to include |
+
+### `comment_on_pr`
+Post a security summary on a GitHub PR or GitLab merge request. Requires
+`GITHUB_TOKEN` or `GITLAB_TOKEN` (+ optional `GITLAB_URL`).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `provider` | string | *required* | `github` or `gitlab` |
+| `repo` | string | *required* | `owner/name` (GitHub) or project ID/path (GitLab) |
+| `pr_number` | int | *required* | PR number / MR IID |
+| `body` | string | *required* | Markdown comment body |
+
+### `notify_slack` / `notify_teams`
+Send a notification to a Slack or Microsoft Teams incoming webhook
+(`SLACK_WEBHOOK_URL` / `TEAMS_WEBHOOK_URL`).
+
+### `create_jira_issue`
+Open a Jira issue for a finding. Requires `JIRA_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `project_key` | string | *required* | Jira project key (e.g. `SEC`) |
+| `summary` | string | *required* | Issue title |
+| `description` | string | *required* | Issue description |
+| `issue_type` | string | `"Bug"` | Jira issue type |
+
+> **Tip:** `scan_vulnerabilities`, `scan_all`, and `scan_git_history` accept
+> `output_format="json"` for machine-readable results in CI/agent pipelines.
+
+> **Auth:** On HTTP transports every tool is scope-gated — `scan:read` (scans,
+> reports, exports), `scan:write` (baselines, patches, uploads, notifications),
+> `config:write` (ignore list). Set `SAST_MCP_JWT_SECRET` and issue scoped JWTs.
+
 ---
 
 ## SARIF / CI/CD Integration
@@ -362,9 +426,20 @@ Push SARIF results to external platforms and remediate findings with agent-writt
 ### Docker
 
 ```bash
+# Minimal image (bandit, njsscan, bearer)
 docker build -t sast-mcp-server .
-docker run -p 8080:8080 -e SAST_MCP_API_KEY=your-key sast-mcp-server --transport sse
+
+# Full image — bundles all CLI scanners (semgrep, trivy, checkov, gitleaks,
+# osv-scanner, …) so scan_all works out of the box
+docker build -f Dockerfile.full -t sast-mcp-server:full .
+
+docker run -p 8080:8080 -e SAST_MCP_JWT_SECRET=your-secret \
+  sast-mcp-server:full --transport streamable-http
 ```
+
+> CodeQL and OWASP ZAP are not bundled in the image — CodeQL ships a multi-GB
+> bundle (mount at runtime) and ZAP's `run_active_scan` orchestrates Docker on
+> the host.
 
 ---
 
@@ -376,11 +451,20 @@ docker run -p 8080:8080 -e SAST_MCP_API_KEY=your-key sast-mcp-server --transport
 |----------|---------|-------------|
 | `SAST_MCP_TIMEOUT` | `300` | Scan timeout in seconds |
 | `SAST_MCP_LOG_LEVEL` | `INFO` | Log level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `SAST_MCP_CACHE_TTL` | `86400` | Cache time-to-live in seconds (non-tagged scans) |
+| `SAST_MCP_CACHE_MAX_SCANS` | `200` | Max non-tagged cached scans to retain (0 = unlimited) |
+| `SAST_MCP_HTTP_RETRIES` | `3` | Retry attempts for integration HTTP calls |
+| `SAST_MCP_HTTP_TIMEOUT` | `60` | Per-request timeout (s) for integration HTTP calls |
 | `SAST_MCP_API_KEY` | *(none)* | API key for remote (HTTP) authentication |
-| `SAST_MCP_JWT_SECRET` | *(none)* | HMAC-SHA256 secret for JWT bearer auth |
+| `SAST_MCP_JWT_SECRET` | *(none)* | HMAC-SHA256 secret for JWT bearer auth (scopes enforced per tool) |
 | `DEFECTDOJO_URL` | *(none)* | Base URL of a DefectDojo instance (for `upload_to_defectdojo`) |
 | `DEFECTDOJO_API_KEY` | *(none)* | DefectDojo API v2 token |
-| `GITHUB_TOKEN` | *(none)* | Token with `security_events: write` (for `upload_to_github`) |
+| `GITHUB_TOKEN` | *(none)* | Token with `security_events: write` (SARIF upload + PR comments) |
+| `GITLAB_TOKEN` | *(none)* | GitLab token with `api` scope (for `comment_on_pr`) |
+| `GITLAB_URL` | `https://gitlab.com` | GitLab base URL (self-managed override) |
+| `SLACK_WEBHOOK_URL` | *(none)* | Slack incoming webhook (for `notify_slack`) |
+| `TEAMS_WEBHOOK_URL` | *(none)* | Microsoft Teams incoming webhook (for `notify_teams`) |
+| `JIRA_URL` / `JIRA_EMAIL` / `JIRA_API_TOKEN` | *(none)* | Jira Cloud credentials (for `create_jira_issue`) |
 
 ---
 

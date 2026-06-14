@@ -1,7 +1,9 @@
 """Base scanner abstract class with shared utilities."""
 
+import asyncio
 import hashlib
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import ClassVar
 
@@ -11,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 # Default subprocess timeout in seconds (overridable via SAST_MCP_TIMEOUT env var)
 DEFAULT_TIMEOUT = 300
+
+_VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
 
 
 class BaseScanner(ABC):
@@ -23,6 +27,33 @@ class BaseScanner(ABC):
 
     #: Registry key / display name for this scanner. Overridden by subclasses.
     name: ClassVar[str] = ""
+
+    #: Command that prints the tool version (e.g. ``["semgrep", "--version"]``).
+    #: Subclasses set this to enable :meth:`get_version`.
+    version_command: ClassVar[list[str] | None] = None
+
+    async def get_version(self) -> str | None:
+        """Return the installed scanner version, or None if undetectable.
+
+        Best-effort: runs ``version_command`` and extracts the first
+        version-like token. Never raises — returns None on any failure.
+        """
+        if not self.version_command:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self.version_command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
+        except (FileNotFoundError, OSError, asyncio.TimeoutError):
+            return None
+        text = out.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None
+        match = _VERSION_RE.search(text)
+        return match.group(0) if match else text.splitlines()[0][:40]
 
     @abstractmethod
     async def check_dependency(self) -> None:

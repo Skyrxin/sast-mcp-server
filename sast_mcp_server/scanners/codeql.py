@@ -83,6 +83,7 @@ class CodeQLScanner(BaseScanner):
     """
 
     name = "codeql"
+    version_command = ["codeql", "version", "--format=terse"]
 
     async def check_dependency(self) -> None:
         try:

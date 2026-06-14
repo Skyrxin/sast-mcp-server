@@ -28,6 +28,7 @@ class NjsscanScanner(BaseScanner):
     """Scanner integration for njsscan (Node.js/JavaScript SAST)."""
 
     name = "njsscan"
+    version_command = ["njsscan", "--version"]
 
     async def check_dependency(self) -> None:
         try:

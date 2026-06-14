@@ -21,6 +21,7 @@ class GitleaksScanner(BaseScanner):
     """
 
     name = "gitleaks"
+    version_command = ["gitleaks", "version"]
 
     async def check_dependency(self) -> None:
         """Check if gitleaks is installed and available in the system PATH."""

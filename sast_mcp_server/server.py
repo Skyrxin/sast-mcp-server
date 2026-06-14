@@ -9,28 +9,44 @@ Optional JWT / API key authentication for remote deployments.
 """
 
 import argparse
+import functools
 import json
 import logging
 import os
 import sys
 import time
 import warnings
+from collections.abc import Awaitable, Callable
 
 from fastmcp import FastMCP
 
 from sast_mcp_server import __version__
 from sast_mcp_server.aggregator import run_all_scanners
-from sast_mcp_server.auth import AuthProvider
+from sast_mcp_server.auth import (
+    SCOPE_CONFIG_WRITE,
+    SCOPE_SCAN_READ,
+    SCOPE_SCAN_WRITE,
+    AuthError,
+    AuthProvider,
+    authorize,
+)
 from sast_mcp_server.cache import ScanCache
+from sast_mcp_server.config import get_settings
 from sast_mcp_server.enrichment.git_diff import get_modified_files
 from sast_mcp_server.enrichment.ignore_manager import IgnoreManager
 from sast_mcp_server.enrichment.patch_apply import apply_unified_diff
 from sast_mcp_server.enrichment.patch_prompt import build_patch_prompt
 from sast_mcp_server.integrations import IntegrationError
 from sast_mcp_server.integrations.defectdojo import upload_to_defectdojo as _dd_upload
+from sast_mcp_server.integrations.github import comment_on_pull_request as _gh_comment
 from sast_mcp_server.integrations.github import upload_to_github as _gh_upload
+from sast_mcp_server.integrations.gitlab import comment_on_merge_request as _gl_comment
+from sast_mcp_server.integrations.jira import create_jira_issue as _jira_create
+from sast_mcp_server.integrations.slack import notify_slack as _slack_notify
+from sast_mcp_server.integrations.teams import notify_teams as _teams_notify
 from sast_mcp_server.models import ConfidenceLevel, SeverityLevel
 from sast_mcp_server.prompts import register_prompts
+from sast_mcp_server.reporting import findings_to_cyclonedx, findings_to_html
 from sast_mcp_server.resources import register_resources
 from sast_mcp_server.sarif import findings_to_sarif
 from sast_mcp_server.scanners.factory import SCANNER_INFO, ScannerFactory
@@ -38,15 +54,16 @@ from sast_mcp_server.scanners.factory import SCANNER_INFO, ScannerFactory
 # ---------------------------------------------------------------------------
 # Logging — MUST go to stderr so stdout stays clean for MCP stdio transport
 # ---------------------------------------------------------------------------
+settings = get_settings()
 logging.basicConfig(
-    level=os.environ.get("SAST_MCP_LOG_LEVEL", "INFO").upper(),
+    level=settings.log_level,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     stream=sys.stderr,
 )
 logger = logging.getLogger("sast_mcp_server")
 
 # Configurable scan timeout (seconds)
-SCAN_TIMEOUT = int(os.environ.get("SAST_MCP_TIMEOUT", "300"))
+SCAN_TIMEOUT = settings.scan_timeout
 
 # ---------------------------------------------------------------------------
 # MCP Server
@@ -76,9 +93,107 @@ register_prompts(mcp)
 # Valid enum values for input validation
 _VALID_SEVERITIES = {s.value for s in SeverityLevel}
 _VALID_CONFIDENCES = {c.value for c in ConfidenceLevel}
+_VALID_OUTPUT_FORMATS = {"markdown", "json"}
+
+# ---------------------------------------------------------------------------
+# Authentication & audit
+# ---------------------------------------------------------------------------
+# Dedicated audit logger — one structured JSON line per tool invocation.
+_audit_logger = logging.getLogger("sast_mcp_server.audit")
+
+
+def _current_token() -> str | None:
+    """Extract the bearer token from the active HTTP request, if any.
+
+    Returns None for stdio/local transports (no request context), which the
+    auth layer treats as "no token" — harmless when auth is disabled.
+    """
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        headers = get_http_headers() or {}
+    except Exception:
+        return None
+    raw = headers.get("authorization") or headers.get("Authorization") or ""
+    raw = raw.strip()
+    if raw.lower().startswith("bearer "):
+        return raw[7:].strip() or None
+    return raw or None
+
+
+def _emit_audit(
+    tool: str, user: str | None, scope: str, target: str, status: str, **extra
+) -> None:
+    """Write a structured JSON audit record to stderr."""
+    record = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "tool": tool,
+        "user": user,
+        "scope": scope,
+        "target": target,
+        "status": status,
+        **extra,
+    }
+    _audit_logger.info(json.dumps(record))
+
+
+def audited(required_scope: str) -> Callable:
+    """Decorator: enforce ``required_scope`` and emit an audit record per call.
+
+    Applied *under* ``@mcp.tool()`` so FastMCP still sees the wrapped function's
+    signature (``functools.wraps`` preserves it). When auth is disabled (stdio),
+    every call is authorized as the anonymous local user.
+    """
+
+    def decorator(func: Callable[..., Awaitable[str]]) -> Callable[..., Awaitable[str]]:
+        @functools.wraps(func)
+        async def wrapper(*args, **kwargs) -> str:
+            tool = func.__name__
+            target = str(
+                kwargs.get("target_path")
+                or kwargs.get("sarif_path")
+                or kwargs.get("repo")
+                or (args[0] if args else "")
+            )
+            provider = AuthProvider()
+            try:
+                ctx = authorize(provider, _current_token(), required_scope)
+            except AuthError as err:
+                _emit_audit(tool, None, required_scope, target, "denied", reason=str(err))
+                return f"Error: authentication failed: {err}"
+
+            start = time.time()
+            result = await func(*args, **kwargs)
+            duration_ms = int((time.time() - start) * 1000)
+            _emit_audit(
+                tool, ctx.user_id, required_scope, target, "ok", duration_ms=duration_ms
+            )
+            return result
+
+        return wrapper
+
+    return decorator
+
+
+def _validate_output_format(fmt: str) -> str | None:
+    """Return an error string if ``fmt`` is not a supported output format."""
+    if fmt not in _VALID_OUTPUT_FORMATS:
+        return (
+            f"Error: Invalid output_format '{fmt}'. "
+            f"Valid values: {', '.join(sorted(_VALID_OUTPUT_FORMATS))}."
+        )
+    return None
+
+
+def _findings_as_json(findings, **meta) -> str:
+    """Serialize findings (plus metadata) as a machine-readable JSON string."""
+    payload = dict(meta)
+    payload["findings"] = [f.to_dict() for f in findings]
+    return json.dumps(payload, indent=2)
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def scan_vulnerabilities(
     target_path: str,
     scanner_name: str = "bearer",
@@ -87,6 +202,7 @@ async def scan_vulnerabilities(
     git_diff_only: bool = False,
     limit: int = 50,
     offset: int = 0,
+    output_format: str = "markdown",
 ) -> str:
     """Scan a target directory for security vulnerabilities using a SAST tool.
 
@@ -99,10 +215,17 @@ async def scan_vulnerabilities(
         git_diff_only: If true, only reports findings in files modified in git diff.
         limit: Maximum number of findings to return (for pagination).
         offset: Pagination offset.
+        output_format: 'markdown' (human-readable, default) or 'json'
+            (machine-readable list of findings for agents / CI).
     """
     # --- Input validation ---
     if not os.path.exists(target_path):
         return f"Error: Target path '{target_path}' does not exist."
+
+    output_format = output_format.lower().strip()
+    fmt_error = _validate_output_format(output_format)
+    if fmt_error:
+        return fmt_error
 
     min_severity = min_severity.upper().strip()
     min_confidence = min_confidence.upper().strip()
@@ -162,6 +285,15 @@ async def scan_vulnerabilities(
     total_findings = len(findings)
     paginated = findings[offset : offset + limit]
 
+    if output_format == "json":
+        return _findings_as_json(
+            paginated,
+            scanner=scanner_name,
+            total=total_findings,
+            offset=offset,
+            returned=len(paginated),
+        )
+
     if not paginated:
         return (
             f"Scan complete. 0 vulnerabilities found matching criteria "
@@ -205,6 +337,7 @@ async def scan_vulnerabilities(
 
 
 @mcp.tool()
+@audited(SCOPE_CONFIG_WRITE)
 async def ignore_vulnerability(
     target_path: str, finding_hash: str, reason: str = ""
 ) -> str:
@@ -228,6 +361,7 @@ async def ignore_vulnerability(
 
 
 @mcp.tool()
+@audited(SCOPE_CONFIG_WRITE)
 async def unignore_vulnerability(target_path: str, finding_hash: str) -> str:
     """Remove a vulnerability from the ignore list so it appears in future scans again.
 
@@ -246,6 +380,7 @@ async def unignore_vulnerability(target_path: str, finding_hash: str) -> str:
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def list_scanners() -> str:
     """List all available SAST scanners, their status, and supported languages.
 
@@ -259,14 +394,19 @@ async def list_scanners() -> str:
         scanner = ScannerFactory.get_scanner(name)
 
         # Check if the scanner binary is available
+        version = None
         try:
             await scanner.check_dependency()
             status = "✅ Installed"
+            version = await scanner.get_version()
         except RuntimeError:
             status = "❌ Not installed"
 
         output.append(f"#### {name}")
-        output.append(f"- **Status:** {status}")
+        if version:
+            output.append(f"- **Status:** {status} (v{version})")
+        else:
+            output.append(f"- **Status:** {status}")
         output.append(f"- **Languages:** {info.get('languages', 'Unknown')}")
         output.append(f"- **Description:** {info.get('description', '')}")
         output.append(f"- **Install:** `{info.get('install', 'See documentation')}`")
@@ -276,6 +416,7 @@ async def list_scanners() -> str:
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def list_ignored_vulnerabilities(target_path: str) -> str:
     """List all currently ignored vulnerability findings for a project.
 
@@ -302,9 +443,11 @@ async def list_ignored_vulnerabilities(target_path: str) -> str:
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def scan_git_history(
     target_path: str = ".",
     min_severity: str = "LOW",
+    output_format: str = "markdown",
 ) -> str:
     """Scan the entire git history for leaked secrets and credentials using Gitleaks.
 
@@ -315,11 +458,17 @@ async def scan_git_history(
     Args:
         target_path: Path to the repository root (must contain a .git directory).
         min_severity: Minimum severity threshold (defaults to LOW).
+        output_format: 'markdown' (human-readable, default) or 'json'
+            (machine-readable list of findings for agents / CI).
 
     Returns:
         Formatted markdown summary of leaked secrets.
     """
     target_path = os.path.abspath(target_path)
+    output_format = output_format.lower().strip()
+    fmt_error = _validate_output_format(output_format)
+    if fmt_error:
+        return fmt_error
     if not os.path.isdir(os.path.join(target_path, ".git")):
         return f"Error: {target_path} is not a valid git repository. A .git directory is required."
 
@@ -339,6 +488,11 @@ async def scan_git_history(
     except Exception as e:
         logger.error(f"Scan failed: {e}", exc_info=True)
         return f"Scan failed: {str(e)}"
+
+    if output_format == "json":
+        if findings:
+            ScanCache(target_path).save_scan(scanner.name, findings)
+        return _findings_as_json(findings, scanner="gitleaks", total=len(findings))
 
     if not findings:
         return "✅ No leaked secrets found in the git history."
@@ -363,6 +517,7 @@ async def scan_git_history(
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
 async def run_active_scan(
     target_path: str,
     docker_compose_file: str,
@@ -420,6 +575,7 @@ async def run_active_scan(
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def export_sarif(
     target_path: str,
     scanner_name: str = "bearer",
@@ -513,6 +669,7 @@ async def export_sarif(
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def scan_all(
     target_path: str,
     min_severity: str = "MEDIUM",
@@ -520,6 +677,7 @@ async def scan_all(
     git_diff_only: bool = False,
     limit: int = 50,
     offset: int = 0,
+    output_format: str = "markdown",
 ) -> str:
     """Scan with ALL installed scanners in parallel, returning deduplicated results.
 
@@ -535,10 +693,17 @@ async def scan_all(
         git_diff_only: If true, only reports findings in files modified in git diff.
         limit: Maximum number of findings to return (for pagination).
         offset: Pagination offset.
+        output_format: 'markdown' (human-readable, default) or 'json'
+            (machine-readable list of findings for agents / CI).
     """
     # --- Input validation ---
     if not os.path.exists(target_path):
         return f"Error: Target path '{target_path}' does not exist."
+
+    output_format = output_format.lower().strip()
+    fmt_error = _validate_output_format(output_format)
+    if fmt_error:
+        return fmt_error
 
     min_severity = min_severity.upper().strip()
     min_confidence = min_confidence.upper().strip()
@@ -593,6 +758,16 @@ async def scan_all(
     total_findings = len(findings)
     paginated = findings[offset : offset + limit]
 
+    if output_format == "json":
+        return _findings_as_json(
+            paginated,
+            scanners_used=sorted(used_scanners),
+            scanners_skipped=sorted(skipped_scanners),
+            total=total_findings,
+            offset=offset,
+            returned=len(paginated),
+        )
+
     # --- Format output ---
     output = ["### Multi-Scanner SAST Results"]
     output.append(f"**Scanners used:** {', '.join(sorted(used_scanners))}")
@@ -645,6 +820,7 @@ async def scan_all(
 # Baseline Tools
 # ---------------------------------------------------------------------------
 @mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
 async def save_baseline(
     target_path: str,
     tag: str = "latest",
@@ -656,7 +832,10 @@ async def save_baseline(
 
     Args:
         target_path: The absolute path to the directory to scan.
-        scanner_name: Scanner to use. Defaults to 'bearer'.
+        scanner_name: Scanner to use, or 'scan_all' to baseline the
+            deduplicated results of every installed scanner (recommended for
+            policy gating with `evaluate_policy(fail_on_new=True)`).
+            Defaults to 'bearer'.
         tag: A name for this baseline (e.g., 'main', 'pre-release').
             Defaults to 'latest'.
         min_severity: Minimum severity to include (LOW, MEDIUM, HIGH, CRITICAL).
@@ -679,27 +858,39 @@ async def save_baseline(
             f"Valid values: {', '.join(sorted(_VALID_CONFIDENCES))}"
         )
 
-    # Run scan
-    try:
-        scanner = ScannerFactory.get_scanner(scanner_name)
-    except ValueError as e:
-        return f"Error: {e}"
-
-    try:
-        await scanner.check_dependency()
-    except RuntimeError as e:
-        return f"Dependency Check Failed: {e}"
-
+    scanner_name = scanner_name.strip()
     start_ms = int(time.time() * 1000)
-    try:
-        findings = await scanner.scan(
+
+    if scanner_name == "scan_all":
+        # Aggregate baseline across all installed scanners.
+        findings, used_scanners, _ = await run_all_scanners(
             target_path,
             min_severity=min_severity,
             min_confidence=min_confidence,
             timeout=SCAN_TIMEOUT,
         )
-    except RuntimeError as e:
-        return f"Scan Failed: {e}"
+        if not used_scanners:
+            return "No scanners are installed; cannot save a baseline."
+    else:
+        try:
+            scanner = ScannerFactory.get_scanner(scanner_name)
+        except ValueError as e:
+            return f"Error: {e}"
+
+        try:
+            await scanner.check_dependency()
+        except RuntimeError as e:
+            return f"Dependency Check Failed: {e}"
+
+        try:
+            findings = await scanner.scan(
+                target_path,
+                min_severity=min_severity,
+                min_confidence=min_confidence,
+                timeout=SCAN_TIMEOUT,
+            )
+        except RuntimeError as e:
+            return f"Scan Failed: {e}"
     duration_ms = int(time.time() * 1000) - start_ms
 
     # Save to cache
@@ -725,6 +916,7 @@ async def save_baseline(
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def compare_baseline(
     target_path: str,
     tag: str = "latest",
@@ -857,11 +1049,262 @@ async def compare_baseline(
     return "\n".join(output)
 
 
+# ---------------------------------------------------------------------------
+# Policy / CI gate
+# ---------------------------------------------------------------------------
+@mcp.tool()
+@audited(SCOPE_SCAN_READ)
+async def evaluate_policy(
+    target_path: str,
+    max_critical: int = 0,
+    max_high: int = -1,
+    max_medium: int = -1,
+    fail_on_new: bool = False,
+    baseline_tag: str = "latest",
+    min_severity: str = "LOW",
+    min_confidence: str = "LOW",
+    output_format: str = "markdown",
+) -> str:
+    """Run all scanners and evaluate findings against a CI security policy.
+
+    Returns an explicit PASS/FAIL verdict suitable for gating a pipeline. A
+    threshold of ``-1`` means "no limit" for that severity. When ``fail_on_new``
+    is set, the result also fails if any finding is new relative to the named
+    baseline (created with ``save_baseline``).
+
+    Args:
+        target_path: The absolute path to the directory to scan.
+        max_critical: Max allowed CRITICAL findings (default 0). -1 = unlimited.
+        max_high: Max allowed HIGH findings. -1 = unlimited (default).
+        max_medium: Max allowed MEDIUM findings. -1 = unlimited (default).
+        fail_on_new: If true, fail when findings are new vs. the baseline.
+        baseline_tag: Baseline tag to diff against when ``fail_on_new`` is set.
+        min_severity: Minimum severity to include in the scan.
+        min_confidence: Minimum confidence to include in the scan.
+        output_format: 'markdown' (default) or 'json' (machine-readable verdict).
+    """
+    if not os.path.exists(target_path):
+        return f"Error: Target path '{target_path}' does not exist."
+
+    output_format = output_format.lower().strip()
+    fmt_error = _validate_output_format(output_format)
+    if fmt_error:
+        return fmt_error
+
+    min_severity = min_severity.upper().strip()
+    min_confidence = min_confidence.upper().strip()
+    if min_severity not in _VALID_SEVERITIES:
+        return (
+            f"Error: Invalid min_severity '{min_severity}'. "
+            f"Valid values: {', '.join(sorted(_VALID_SEVERITIES))}"
+        )
+
+    findings, used_scanners, skipped_scanners = await run_all_scanners(
+        target_path,
+        min_severity=min_severity,
+        min_confidence=min_confidence,
+        timeout=SCAN_TIMEOUT,
+    )
+
+    if not used_scanners:
+        return (
+            "No scanners are installed; cannot evaluate policy. "
+            "Install at least one scanner first."
+        )
+
+    # Filter ignored findings so suppressed FPs don't fail the gate.
+    ignore_manager = IgnoreManager(target_path)
+    findings = [f for f in findings if not ignore_manager.is_ignored(f.finding_hash)]
+
+    # Count by severity.
+    counts = {level.value: 0 for level in SeverityLevel}
+    for f in findings:
+        counts[f.severity.value] += 1
+
+    # Evaluate thresholds (-1 means unlimited).
+    violations: list[str] = []
+    thresholds = {
+        "CRITICAL": max_critical,
+        "HIGH": max_high,
+        "MEDIUM": max_medium,
+    }
+    for sev, limit_val in thresholds.items():
+        if limit_val >= 0 and counts[sev] > limit_val:
+            violations.append(
+                f"{counts[sev]} {sev} finding(s) exceed the allowed maximum of {limit_val}"
+            )
+
+    # Optional baseline comparison.
+    new_count = 0
+    baseline_checked = False
+    if fail_on_new:
+        cache = ScanCache(target_path)
+        baseline = cache.load_by_tag("scan_all", baseline_tag)
+        if baseline is not None:
+            baseline_checked = True
+            diff = cache.compare(baseline, findings)
+            new_count = len(diff.new_findings)
+            if new_count > 0:
+                violations.append(
+                    f"{new_count} new finding(s) introduced vs. baseline '{baseline_tag}'"
+                )
+
+    passed = not violations
+
+    if output_format == "json":
+        return json.dumps(
+            {
+                "verdict": "PASS" if passed else "FAIL",
+                "passed": passed,
+                "counts": counts,
+                "thresholds": thresholds,
+                "violations": violations,
+                "fail_on_new": fail_on_new,
+                "baseline_checked": baseline_checked,
+                "new_findings": new_count,
+                "scanners_used": sorted(used_scanners),
+                "scanners_skipped": sorted(skipped_scanners),
+                "total_findings": len(findings),
+            },
+            indent=2,
+        )
+
+    verdict = "✅ PASS" if passed else "❌ FAIL"
+    output = [f"### Security Policy: {verdict}"]
+    output.append(f"**Scanners used:** {', '.join(sorted(used_scanners))}")
+    output.append(
+        "**Findings:** "
+        + ", ".join(f"{sev}={counts[sev]}" for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW"])
+    )
+    if fail_on_new:
+        if baseline_checked:
+            output.append(f"**New vs. baseline `{baseline_tag}`:** {new_count}")
+        else:
+            output.append(
+                f"**New vs. baseline `{baseline_tag}`:** baseline not found (skipped)"
+            )
+    output.append("")
+    if violations:
+        output.append("#### Policy Violations")
+        for v in violations:
+            output.append(f"- ❌ {v}")
+    else:
+        output.append("All policy thresholds satisfied.")
+    return "\n".join(output)
+
+
+# ---------------------------------------------------------------------------
+# Reporting (SBOM / HTML)
+# ---------------------------------------------------------------------------
+@mcp.tool()
+@audited(SCOPE_SCAN_READ)
+async def export_sbom(
+    target_path: str,
+    output_path: str = "",
+    min_severity: str = "LOW",
+    sca_only: bool = True,
+) -> str:
+    """Run all scanners and export a CycloneDX 1.5 SBOM / vulnerability report.
+
+    Produces the supply-chain artifact enterprises expect: a CycloneDX document
+    listing discovered vulnerabilities (and, for dependency findings, the
+    affected components).
+
+    Args:
+        target_path: The absolute path to scan.
+        output_path: File path to write the CycloneDX JSON (empty = return inline).
+        min_severity: Minimum severity to include.
+        sca_only: Include only dependency (SCA) findings (default). Set False to
+            include every finding as a vulnerability entry.
+    """
+    if not os.path.exists(target_path):
+        return f"Error: Target path '{target_path}' does not exist."
+
+    min_severity = min_severity.upper().strip()
+    if min_severity not in _VALID_SEVERITIES:
+        return (
+            f"Error: Invalid min_severity '{min_severity}'. "
+            f"Valid values: {', '.join(sorted(_VALID_SEVERITIES))}"
+        )
+
+    findings, used_scanners, _ = await run_all_scanners(
+        target_path, min_severity=min_severity, timeout=SCAN_TIMEOUT
+    )
+    if not used_scanners:
+        return "No scanners are installed; cannot generate an SBOM."
+
+    bom = findings_to_cyclonedx(findings, version=__version__, sca_only=sca_only)
+    bom_json = json.dumps(bom, indent=2)
+
+    if output_path:
+        try:
+            with open(output_path, "w", encoding="utf-8") as fh:
+                fh.write(bom_json)
+        except OSError as e:
+            return f"Error writing SBOM file: {e}"
+        return (
+            f"✅ CycloneDX SBOM written to `{output_path}` "
+            f"({len(bom['vulnerabilities'])} vulnerabilities, "
+            f"{len(bom['components'])} components)."
+        )
+
+    return f"### CycloneDX SBOM\n\n```json\n{bom_json}\n```"
+
+
+@mcp.tool()
+@audited(SCOPE_SCAN_READ)
+async def generate_report(
+    target_path: str,
+    output_path: str = "",
+    min_severity: str = "LOW",
+) -> str:
+    """Run all scanners and render a standalone HTML executive security report.
+
+    Args:
+        target_path: The absolute path to scan.
+        output_path: File path to write the HTML report (empty = return inline).
+        min_severity: Minimum severity to include.
+    """
+    if not os.path.exists(target_path):
+        return f"Error: Target path '{target_path}' does not exist."
+
+    min_severity = min_severity.upper().strip()
+    if min_severity not in _VALID_SEVERITIES:
+        return (
+            f"Error: Invalid min_severity '{min_severity}'. "
+            f"Valid values: {', '.join(sorted(_VALID_SEVERITIES))}"
+        )
+
+    findings, used_scanners, _ = await run_all_scanners(
+        target_path, min_severity=min_severity, timeout=SCAN_TIMEOUT
+    )
+    if not used_scanners:
+        return "No scanners are installed; cannot generate a report."
+
+    report = findings_to_html(
+        findings, project=os.path.basename(os.path.abspath(target_path)),
+        scanners=sorted(used_scanners),
+    )
+
+    if output_path:
+        try:
+            with open(output_path, "w", encoding="utf-8") as fh:
+                fh.write(report)
+        except OSError as e:
+            return f"Error writing report file: {e}"
+        return (
+            f"✅ HTML report written to `{output_path}` "
+            f"({len(findings)} findings from {len(used_scanners)} scanners)."
+        )
+
+    return report
+
 
 # ---------------------------------------------------------------------------
 # Dashboard Integrations
 # ---------------------------------------------------------------------------
 @mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
 async def upload_to_defectdojo(
     sarif_path: str,
     engagement_id: int,
@@ -901,6 +1344,7 @@ async def upload_to_defectdojo(
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
 async def upload_to_github(
     sarif_path: str,
     repo: str,
@@ -935,9 +1379,112 @@ async def upload_to_github(
 
 
 # ---------------------------------------------------------------------------
+# PR/MR comments, notifications, ticketing
+# ---------------------------------------------------------------------------
+@mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
+async def comment_on_pr(
+    provider: str,
+    repo: str,
+    pr_number: int,
+    body: str,
+) -> str:
+    """Post a security summary comment on a GitHub PR or GitLab merge request.
+
+    Credentials come from environment variables only: GITHUB_TOKEN for GitHub,
+    or GITLAB_TOKEN (+ optional GITLAB_URL) for GitLab.
+
+    Args:
+        provider: 'github' or 'gitlab'.
+        repo: For GitHub, 'owner/name'. For GitLab, the numeric project ID or
+            URL-encoded 'group/project' path.
+        pr_number: PR number (GitHub) or merge request IID (GitLab).
+        body: Markdown comment body (e.g. a scan summary or gate result).
+    """
+    provider = provider.lower().strip()
+    try:
+        if provider == "github":
+            result = await _gh_comment(repo, pr_number, body)
+        elif provider == "gitlab":
+            result = await _gl_comment(repo, pr_number, body)
+        else:
+            return "Error: provider must be 'github' or 'gitlab'."
+    except IntegrationError as e:
+        return f"Comment failed: {e}"
+
+    link = result.get("html_url") or result.get("web_url") or ""
+    return f"✅ Comment posted on {provider} {repo} #{pr_number}." + (
+        f"\n{link}" if link else ""
+    )
+
+
+@mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
+async def notify_slack(message: str) -> str:
+    """Send a notification to the configured Slack incoming webhook.
+
+    Requires the SLACK_WEBHOOK_URL environment variable.
+
+    Args:
+        message: The message text (Slack mrkdwn supported).
+    """
+    try:
+        await _slack_notify(message)
+    except IntegrationError as e:
+        return f"Slack notification failed: {e}"
+    return "✅ Slack notification sent."
+
+
+@mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
+async def notify_teams(message: str, title: str = "SAST Security Notification") -> str:
+    """Send a notification to the configured Microsoft Teams incoming webhook.
+
+    Requires the TEAMS_WEBHOOK_URL environment variable.
+
+    Args:
+        message: The message body (Markdown supported).
+        title: Card title.
+    """
+    try:
+        await _teams_notify(message, title=title)
+    except IntegrationError as e:
+        return f"Teams notification failed: {e}"
+    return "✅ Microsoft Teams notification sent."
+
+
+@mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
+async def create_jira_issue(
+    project_key: str,
+    summary: str,
+    description: str,
+    issue_type: str = "Bug",
+) -> str:
+    """Open a Jira issue for a security finding.
+
+    Requires the JIRA_URL, JIRA_EMAIL, and JIRA_API_TOKEN environment variables.
+
+    Args:
+        project_key: The Jira project key (e.g. 'SEC').
+        summary: Issue title.
+        description: Issue description (plain text).
+        issue_type: Jira issue type name (default 'Bug').
+    """
+    try:
+        result = await _jira_create(project_key, summary, description, issue_type)
+    except IntegrationError as e:
+        return f"Jira issue creation failed: {e}"
+
+    key = result.get("key", "")
+    return f"✅ Created Jira issue {key}." if key else "✅ Jira issue created."
+
+
+# ---------------------------------------------------------------------------
 # AI Patch Generation
 # ---------------------------------------------------------------------------
 @mcp.tool()
+@audited(SCOPE_SCAN_READ)
 async def generate_fix_prompt(
     target_path: str,
     finding_hash: str,
@@ -964,6 +1511,7 @@ async def generate_fix_prompt(
 
 
 @mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
 async def apply_patch(
     target_path: str,
     patch: str,

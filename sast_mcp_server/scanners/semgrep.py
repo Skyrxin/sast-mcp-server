@@ -5,6 +5,7 @@ import json
 import logging
 
 from sast_mcp_server.enrichment.ast_context import get_function_context
+from sast_mcp_server.enrichment.metadata import join_values, to_str_list
 from sast_mcp_server.models import (
     ConfidenceLevel,
     Finding,
@@ -32,6 +33,7 @@ class SemgrepScanner(BaseScanner):
     """
 
     name = "semgrep"
+    version_command = ["semgrep", "--version"]
 
     async def check_dependency(self) -> None:
         try:
@@ -135,6 +137,11 @@ class SemgrepScanner(BaseScanner):
             message = result.get("extra", {}).get("message", "")
             language = self._detect_language(file_path)
 
+            # Enterprise metadata from Semgrep rule metadata
+            cwe = join_values(metadata.get("cwe"))
+            owasp = join_values(metadata.get("owasp"))
+            references = to_str_list(metadata.get("references"))
+
             # Normalize to valid enums
             if severity not in SeverityLevel.__members__:
                 severity = "MEDIUM"
@@ -154,6 +161,9 @@ class SemgrepScanner(BaseScanner):
                     context=context_code,
                     language=language,
                     finding_hash=self.generate_hash(file_path, rule_id, context_code),
+                    cwe=cwe,
+                    owasp_category=owasp,
+                    references=references,
                 )
             )
 

@@ -104,15 +104,37 @@ def _deduplicate_findings(findings: list[Finding]) -> list[Finding]:
         existing = seen.get(finding.finding_hash)
         if existing is None:
             seen[finding.finding_hash] = finding
-        else:
-            # Keep the one with higher severity
-            existing_order = SEVERITY_ORDER.get(existing.severity, 0)
-            new_order = SEVERITY_ORDER.get(finding.severity, 0)
+            continue
 
-            if new_order > existing_order:
-                seen[finding.finding_hash] = finding
-            elif new_order == existing_order and finding.data_flow and not existing.data_flow:
-                # Prefer findings with data flow traces
-                seen[finding.finding_hash] = finding
+        # Keep the one with higher severity (or richer data flow on a tie),
+        # but salvage metadata from the loser so cross-scanner enrichment
+        # (e.g. one scanner has CWE, another has CVSS) is not lost.
+        existing_order = SEVERITY_ORDER.get(existing.severity, 0)
+        new_order = SEVERITY_ORDER.get(finding.severity, 0)
+
+        if new_order > existing_order or (
+            new_order == existing_order and finding.data_flow and not existing.data_flow
+        ):
+            _merge_metadata(into=finding, frm=existing)
+            seen[finding.finding_hash] = finding
+        else:
+            _merge_metadata(into=existing, frm=finding)
 
     return list(seen.values())
+
+
+def _merge_metadata(into: Finding, frm: Finding) -> None:
+    """Fill empty enterprise-metadata fields on ``into`` from ``frm``."""
+    if not into.cwe and frm.cwe:
+        into.cwe = frm.cwe
+    if into.cvss_score is None and frm.cvss_score is not None:
+        into.cvss_score = frm.cvss_score
+    if not into.cvss_vector and frm.cvss_vector:
+        into.cvss_vector = frm.cvss_vector
+    if not into.owasp_category and frm.owasp_category:
+        into.owasp_category = frm.owasp_category
+    if not into.remediation and frm.remediation:
+        into.remediation = frm.remediation
+    if frm.references:
+        seen = set(into.references)
+        into.references.extend(r for r in frm.references if r not in seen)
