@@ -2,11 +2,26 @@
 
 import asyncio
 import logging
+import time
 
+from sast_mcp_server import metrics
+from sast_mcp_server.config import get_settings
 from sast_mcp_server.models import SEVERITY_ORDER, Finding
 from sast_mcp_server.scanners.factory import ScannerFactory
 
 logger = logging.getLogger(__name__)
+
+# Bounds the number of subprocess scanners running at once so a large scan
+# fan-out can't exhaust CPU/file descriptors. Size 0 (config) = unlimited.
+_max_concurrent = get_settings().max_concurrent_scans
+_scan_semaphore: asyncio.Semaphore | None = (
+    asyncio.Semaphore(_max_concurrent) if _max_concurrent > 0 else None
+)
+
+
+def _scanner_timeout(name: str, default_timeout: int) -> int:
+    """Per-scanner timeout override from config, falling back to the default."""
+    return get_settings().scanner_timeouts.get(name, default_timeout)
 
 
 async def run_all_scanners(
@@ -51,17 +66,36 @@ async def run_all_scanners(
 
     # Run all available scanners concurrently
     async def _run_scanner(name: str, scanner) -> tuple[str, list[Finding] | Exception]:
+        scanner_timeout = _scanner_timeout(name, timeout)
+        start = time.time()
         try:
-            findings = await scanner.scan(
-                target_path,
-                min_severity=min_severity,
-                min_confidence=min_confidence,
-                modified_files=modified_files,
-                timeout=timeout,
+            if _scan_semaphore is not None:
+                async with _scan_semaphore:
+                    findings = await scanner.scan(
+                        target_path,
+                        min_severity=min_severity,
+                        min_confidence=min_confidence,
+                        modified_files=modified_files,
+                        timeout=scanner_timeout,
+                    )
+            else:
+                findings = await scanner.scan(
+                    target_path,
+                    min_severity=min_severity,
+                    min_confidence=min_confidence,
+                    modified_files=modified_files,
+                    timeout=scanner_timeout,
+                )
+            metrics.inc("sast_scans_total", labels={"scanner": name})
+            metrics.observe(
+                "sast_scan_duration_seconds",
+                time.time() - start,
+                labels={"scanner": name},
             )
             return (name, findings)
         except Exception as e:
             logger.warning("Scanner %s failed: %s", name, e)
+            metrics.inc("sast_scan_errors_total", labels={"scanner": name})
             return (name, e)
 
     tasks = [_run_scanner(name, scanner) for name, scanner in available]
@@ -88,6 +122,7 @@ async def run_all_scanners(
         reverse=True,
     )
 
+    metrics.inc("sast_findings_total", value=len(deduped))
     return deduped, used_scanners, skipped
 
 

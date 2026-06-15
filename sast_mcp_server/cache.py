@@ -4,6 +4,7 @@ Stores scan results in `.sast-mcp-cache/` within the target project directory.
 Supports named baselines (tags) for trend analysis and regression detection.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -16,6 +17,44 @@ from sast_mcp_server.config import get_settings
 from sast_mcp_server.models import Finding, SeverityLevel
 
 logger = logging.getLogger(__name__)
+
+# Files/dirs ignored when fingerprinting a target for incremental scans.
+_FINGERPRINT_SKIP_DIRS = {
+    ".git", ".sast-mcp-cache",
+    "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache",
+    ".pytest_cache", "dist", "build", ".tox",
+}
+
+
+def compute_target_fingerprint(target_path: str) -> str:
+    """Return a hash of the target's source files (path + size + mtime).
+
+    Used for incremental scans: if the fingerprint matches a cached scan, the
+    files haven't changed and the cached findings can be reused. Best-effort —
+    skips common vendored/build directories and unreadable files.
+    """
+    target_path = os.path.abspath(target_path)
+    if os.path.isfile(target_path):
+        try:
+            st = os.stat(target_path)
+            payload = f"{target_path}:{st.st_size}:{int(st.st_mtime)}"
+        except OSError:
+            payload = target_path
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    parts: list[str] = []
+    for root, dirs, files in os.walk(target_path):
+        dirs[:] = sorted(d for d in dirs if d not in _FINGERPRINT_SKIP_DIRS)
+        for name in sorted(files):
+            fp = os.path.join(root, name)
+            try:
+                st = os.stat(fp)
+            except OSError:
+                continue
+            rel = os.path.relpath(fp, target_path).replace("\\", "/")
+            parts.append(f"{rel}:{st.st_size}:{int(st.st_mtime)}")
+    digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+    return digest
 
 # Default cache TTL: 24 hours (from validated central config)
 DEFAULT_CACHE_TTL = get_settings().cache_ttl
@@ -65,6 +104,7 @@ class CachedScan:
     min_severity: str
     duration_ms: int
     findings: list[Finding]
+    fingerprint: str = ""
 
 
 @dataclass
@@ -103,6 +143,7 @@ class ScanCache:
         tag: str | None = None,
         min_severity: str = "LOW",
         duration_ms: int = 0,
+        fingerprint: str = "",
     ) -> str:
         """Save scan results to cache.
 
@@ -112,6 +153,7 @@ class ScanCache:
             tag: Optional named tag (e.g., 'main', 'pre-release').
             min_severity: The minimum severity filter used.
             duration_ms: How long the scan took in milliseconds.
+            fingerprint: Optional target fingerprint for incremental-scan reuse.
 
         Returns:
             The cache ID of the saved scan.
@@ -131,6 +173,7 @@ class ScanCache:
             "finding_count": len(findings),
             "min_severity": min_severity,
             "duration_ms": duration_ms,
+            "fingerprint": fingerprint,
             "findings": [f.to_dict() for f in findings],
         }
 
@@ -199,6 +242,20 @@ class ScanCache:
         if not files:
             return None
         return self._load_file(files[0])
+
+    def load_fresh(self, scanner_name: str, fingerprint: str) -> CachedScan | None:
+        """Return the latest cached scan iff its fingerprint matches.
+
+        Powers incremental scans: a non-empty matching fingerprint means the
+        target's files are unchanged since that scan, so its findings are reused
+        instead of re-running the scanner.
+        """
+        if not fingerprint:
+            return None
+        latest = self.load_latest(scanner_name)
+        if latest is not None and latest.fingerprint == fingerprint:
+            return latest
+        return None
 
     def load_by_tag(self, scanner_name: str, tag: str) -> CachedScan | None:
         """Load a named baseline scan.
@@ -418,6 +475,7 @@ class ScanCache:
             min_severity=data.get("min_severity", "LOW"),
             duration_ms=data.get("duration_ms", 0),
             findings=findings,
+            fingerprint=data.get("fingerprint", ""),
         )
 
 

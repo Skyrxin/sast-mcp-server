@@ -6,10 +6,15 @@ SCA scanners the affected packages are also emitted as ``components`` so the
 document doubles as a lightweight dependency SBOM.
 """
 
+import asyncio
+import json
+import logging
 import re
 from datetime import datetime, timezone
 
 from sast_mcp_server.models import Finding, SeverityLevel
+
+logger = logging.getLogger(__name__)
 
 CYCLONEDX_SPEC_VERSION = "1.5"
 
@@ -48,10 +53,40 @@ def _vuln_id(finding: Finding) -> str:
     return finding.title or finding.finding_hash[:12]
 
 
+async def syft_cyclonedx_components(
+    target_path: str, timeout: int = 120
+) -> list[dict] | None:
+    """Return the CycloneDX ``components`` array produced by Syft, or None.
+
+    When Syft is installed, this yields a *complete* dependency inventory
+    (including components with no known vulnerability) — a true SBOM rather than
+    the findings-derived list. Returns None if Syft is unavailable or errors.
+    """
+    cmd = ["syft", f"dir:{target_path}", "-o", "cyclonedx-json"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except (FileNotFoundError, OSError, asyncio.TimeoutError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        doc = json.loads(stdout.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    components = doc.get("components")
+    return components if isinstance(components, list) else None
+
+
 def findings_to_cyclonedx(
     findings: list[Finding],
     version: str = "0.7.0",
     sca_only: bool = True,
+    extra_components: list[dict] | None = None,
 ) -> dict:
     """Convert findings into a CycloneDX 1.5 BOM dict.
 
@@ -60,6 +95,8 @@ def findings_to_cyclonedx(
         version: Tool version recorded in metadata.
         sca_only: If True (default), include only dependency (SCA) findings —
             the natural scope of an SBOM/VDR. If False, include every finding.
+        extra_components: Optional component inventory (e.g. from Syft) merged in
+            so the BOM lists dependencies even when they have no vulnerability.
 
     Returns:
         A CycloneDX 1.5 document as a dict.
@@ -69,6 +106,11 @@ def findings_to_cyclonedx(
     ]
 
     components: dict[str, dict] = {}
+    if extra_components:
+        for comp in extra_components:
+            ref = comp.get("bom-ref") or comp.get("purl") or comp.get("name")
+            if ref:
+                components.setdefault(str(ref), comp)
     vulnerabilities: list[dict] = []
 
     for finding in selected:

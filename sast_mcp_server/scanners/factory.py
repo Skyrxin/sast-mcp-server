@@ -8,6 +8,7 @@ from sast_mcp_server.scanners.bearer import BearerScanner
 from sast_mcp_server.scanners.checkov import CheckovScanner
 from sast_mcp_server.scanners.codeql import CodeQLScanner
 from sast_mcp_server.scanners.gitleaks import GitleaksScanner
+from sast_mcp_server.scanners.grype import GrypeScanner
 from sast_mcp_server.scanners.njsscan import NjsscanScanner
 from sast_mcp_server.scanners.osv_scanner import OsvScanner
 from sast_mcp_server.scanners.semgrep import SemgrepScanner
@@ -26,6 +27,7 @@ _SCANNER_REGISTRY: dict[str, type[BaseScanner]] = {
     "codeql": CodeQLScanner,
     "checkov": CheckovScanner,
     "gitleaks": GitleaksScanner,
+    "grype": GrypeScanner,
     "osv-scanner": OsvScanner,
     "zap": ZapScanner,
 }
@@ -74,6 +76,11 @@ SCANNER_INFO: dict[str, dict[str, str]] = {
         "description": "Deep secret scanning in git history.",
         "languages": "All",
         "install": "brew install gitleaks / wget https://github.com/gitleaks/gitleaks/releases/...",
+    },
+    "grype": {
+        "description": "Vulnerability scanner for images, filesystems, and SBOMs (Anchore).",
+        "languages": "Containers, OS packages, language deps (lockfiles, SBOMs)",
+        "install": "https://github.com/anchore/grype#installation",
     },
     "osv-scanner": {
         "description": "Software Composition Analysis against OSV database.",

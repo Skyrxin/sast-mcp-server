@@ -7,7 +7,7 @@
 
 **Static Application Security Testing (SAST) for AI agents.** A production-ready [MCP](https://modelcontextprotocol.io/) server that gives any AI agent the ability to scan code for security vulnerabilities.
 
-Supports **10 industry-standard scanners**:
+Supports **11 industry-standard scanners**:
 
 | Scanner | Languages / Scope | Type |
 |---------|-------------------|------|
@@ -15,11 +15,12 @@ Supports **10 industry-standard scanners**:
 | **[njsscan](https://github.com/ajinabraham/njsscan)** | JavaScript, Node.js | Static analysis |
 | **[Bearer](https://www.bearer.com/)** | Python, JS, Ruby, Java, Go, PHP | Data-flow SAST |
 | **[Semgrep](https://semgrep.dev/)** | 30+ languages | Rule-based SAST |
-| **[Trivy](https://trivy.dev/)** | All (CVEs, Secrets, IaC) | Multi-scanner |
+| **[Trivy](https://trivy.dev/)** | All (CVEs, Secrets, IaC, images) | Multi-scanner |
 | **[CodeQL](https://codeql.github.com/)** | Python, JS, Java, Go, C/C++, C#, Ruby, Swift | Semantic SAST |
 | **[Checkov](https://www.checkov.io/)** | Terraform, K8s, Docker, CloudFormation | IaC policy scanner |
 | **[Gitleaks](https://gitleaks.io/)** | All (.git history) | Deep secret scanning |
 | **[OSV-Scanner](https://google.github.io/osv-scanner/)**| Multiple (lockfiles, sboms) | SCA |
+| **[Grype](https://github.com/anchore/grype)** | Containers, OS packages, lockfiles, SBOMs | SCA / image scanning |
 | **[OWASP ZAP](https://www.zaproxy.org/)** | RUNTIME | Dynamic (DAST) via Docker |
 
 Works with **any MCP-compatible agent**: Gemini CLI, Claude Desktop, OpenAI Agents, Cursor, Windsurf, and more.
@@ -28,7 +29,7 @@ Works with **any MCP-compatible agent**: Gemini CLI, Claude Desktop, OpenAI Agen
 
 ## Features
 
-- 🔍 **10 SAST/SCA/DAST scanners** with a unified output format
+- 🔍 **11 SAST/SCA/DAST scanners** with a unified output format
 - 🌳 **AST-aware context** — shows the full enclosing function, not just a line number
 - 📊 **Severity & confidence filtering** — focus on what matters
 - 🔀 **Git diff mode** — scan only modified files for incremental reviews
@@ -300,7 +301,9 @@ Run all scanners and return an explicit **PASS/FAIL** verdict for CI gating.
 | `output_format` | string | `"markdown"` | `markdown` or `json` |
 
 ### `export_sbom`
-Run all scanners and export a CycloneDX 1.5 SBOM / vulnerability report.
+Run all scanners and export an SBOM / vulnerability report. In CycloneDX mode, if
+[Syft](https://github.com/anchore/syft) is installed the component inventory is the
+*full* dependency list (not just vulnerable packages).
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -308,15 +311,71 @@ Run all scanners and export a CycloneDX 1.5 SBOM / vulnerability report.
 | `output_path` | string | `""` | File to write (empty = return inline) |
 | `min_severity` | string | `"LOW"` | Minimum severity to include |
 | `sca_only` | bool | `true` | Only dependency (SCA) findings; `false` = all |
+| `format` | string | `"cyclonedx"` | `cyclonedx` or `spdx` (SPDX 2.3) |
 
 ### `generate_report`
-Run all scanners and render a standalone HTML executive security report.
+Run all scanners and render an executive security report.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `target_path` | string | *required* | Path to scan |
-| `output_path` | string | `""` | File to write (empty = return inline) |
+| `output_path` | string | `""` | File to write (empty = return inline HTML; required for PDF) |
 | `min_severity` | string | `"LOW"` | Minimum severity to include |
+| `format` | string | `"html"` | `html` or `pdf` (needs the `[pdf]` extra) |
+
+### `compliance_report`
+Map findings to a compliance framework and report the posture.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Path to scan |
+| `framework` | string | `"owasp"` | `owasp`, `sans`, `pci`, or `cis` |
+| `output_path` | string | `""` | Optional file to write the markdown report |
+| `min_severity` | string | `"LOW"` | Minimum severity to include |
+
+### `scan_image`
+Scan a container image reference for vulnerabilities and secrets (Trivy or Grype).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `image_ref` | string | *required* | Image reference, e.g. `nginx:1.25` |
+| `scanner_name` | string | `"trivy"` | `trivy` or `grype` |
+| `min_severity` | string | `"MEDIUM"` | Minimum severity to report |
+| `output_format` | string | `"markdown"` | `markdown` or `json` |
+
+### `remediate_and_verify`
+Closed-loop remediation: dry-run a patch, apply it, re-scan, and confirm the
+finding is gone (rolling the patch back on failure).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Project root (with a `.sast-mcp-cache`) |
+| `finding_hash` | string | *required* | Hash of the finding to fix |
+| `patch` | string | *required* | Unified diff to apply |
+| `scanner_name` | string | `""` | Re-scan scanner (default: the finding's scanner) |
+| `auto_rollback` | bool | `true` | Revert the patch if verification fails |
+
+### `import_sarif`
+Ingest an external SARIF file (Snyk, Veracode, CI jobs, …) into the normalized
+finding pipeline so it joins dedup / baselines / dashboards.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Project root the results belong to |
+| `sarif_path` | string | *required* | Path to a SARIF 2.1.0 file |
+| `scanner_name` | string | `"external"` | Source scanner name to record |
+| `save` | bool | `true` | Cache the imported findings |
+
+### `triage_finding`
+Get an exploitability/false-positive assessment prompt, or record a CycloneDX VEX
+decision (suppressing dispositions also add the finding to the ignore-list).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `target_path` | string | *required* | Project root (with a `.sast-mcp-cache`) |
+| `finding_hash` | string | *required* | Hash of the finding to triage |
+| `disposition` | string | `""` | `exploitable`, `not_affected`, `false_positive`, `resolved`, `in_triage` (empty = return a prompt) |
+| `justification` | string | `""` | Rationale / CycloneDX justification keyword |
 
 ### `comment_on_pr`
 Post a security summary on a GitHub PR or GitLab merge request. Requires
@@ -455,6 +514,9 @@ docker run -p 8080:8080 -e SAST_MCP_JWT_SECRET=your-secret \
 | `SAST_MCP_CACHE_MAX_SCANS` | `200` | Max non-tagged cached scans to retain (0 = unlimited) |
 | `SAST_MCP_HTTP_RETRIES` | `3` | Retry attempts for integration HTTP calls |
 | `SAST_MCP_HTTP_TIMEOUT` | `60` | Per-request timeout (s) for integration HTTP calls |
+| `SAST_MCP_MAX_CONCURRENT_SCANS` | `8` | Max subprocess scanners running at once (0 = unlimited) |
+| `SAST_MCP_RATE_LIMIT_PER_MIN` | `0` | Per-client request budget for HTTP transports (0 = disabled) |
+| `SAST_MCP_SCANNER_TIMEOUTS` | *(none)* | JSON map of per-scanner timeout overrides, e.g. `{"trivy":600}` |
 | `SAST_MCP_API_KEY` | *(none)* | API key for remote (HTTP) authentication |
 | `SAST_MCP_JWT_SECRET` | *(none)* | HMAC-SHA256 secret for JWT bearer auth (scopes enforced per tool) |
 | `DEFECTDOJO_URL` | *(none)* | Base URL of a DefectDojo instance (for `upload_to_defectdojo`) |
@@ -465,6 +527,22 @@ docker run -p 8080:8080 -e SAST_MCP_JWT_SECRET=your-secret \
 | `SLACK_WEBHOOK_URL` | *(none)* | Slack incoming webhook (for `notify_slack`) |
 | `TEAMS_WEBHOOK_URL` | *(none)* | Microsoft Teams incoming webhook (for `notify_teams`) |
 | `JIRA_URL` / `JIRA_EMAIL` / `JIRA_API_TOKEN` | *(none)* | Jira Cloud credentials (for `create_jira_issue`) |
+
+### Operational endpoints (HTTP transports)
+
+When running with `--transport streamable-http`, the server exposes:
+
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /health` | Liveness probe — `200` with version while the process is up |
+| `GET /ready` | Readiness probe — lists installed scanners (`503` if none) |
+| `GET /metrics` | Prometheus text exposition (tool calls, scan durations, findings) |
+
+### Incremental scans
+
+`scan_vulnerabilities` and `scan_all` accept `use_cache=true`: the server
+fingerprints the target's files and reuses the previous scan when nothing has
+changed, so repeated scans in a session are fast.
 
 ---
 
@@ -494,12 +572,15 @@ python -m sast_mcp_server
 sast_mcp_server/
 ├── __init__.py          # Package version
 ├── __main__.py          # python -m entry point
-├── server.py            # FastMCP server with all tools
+├── server.py            # FastMCP server with all tools + /health /ready /metrics
 ├── models.py            # Typed data models (Finding, Severity, etc.)
+├── config.py            # Central validated settings (env-driven)
 ├── sarif.py             # SARIF 2.1.0 export and parsing
 ├── aggregator.py        # Multi-scanner parallel execution + deduplication
-├── cache.py             # Scan result caching, baselines, and comparison
+├── cache.py             # Scan caching, baselines, comparison, fingerprints
 ├── auth.py              # JWT / API key authentication for remote transports
+├── metrics.py           # In-process Prometheus metrics
+├── ratelimit.py         # Per-client token-bucket rate limiting
 ├── prompts.py           # MCP prompt templates (security workflows)
 ├── resources.py         # MCP resources (sast:// dashboards and metadata)
 ├── scanners/
@@ -514,16 +595,27 @@ sast_mcp_server/
 │   ├── checkov.py       # Checkov (IaC policies)
 │   ├── gitleaks.py      # Gitleaks (git history secret scanning)
 │   ├── osv_scanner.py   # OSV-Scanner (SCA / dependency CVEs)
+│   ├── grype.py         # Grype (SCA + container image scanning)
 │   └── zap.py           # OWASP ZAP (DAST via Docker)
 ├── enrichment/
 │   ├── ast_context.py   # AST-aware code context extraction
 │   ├── git_diff.py      # Git diff for incremental scanning
 │   ├── ignore_manager.py # Finding ignore list management
 │   ├── patch_prompt.py  # Builds LLM prompts to fix a cached finding
-│   └── patch_apply.py   # Applies agent-generated diffs via `git apply`
+│   └── patch_apply.py   # Applies/reverts agent-generated diffs via `git apply`
+├── reporting/
+│   ├── sbom.py          # CycloneDX SBOM/VDR (+ optional Syft inventory)
+│   ├── spdx.py          # SPDX 2.3 SBOM
+│   ├── vex.py           # CycloneDX VEX statements (triage decisions)
+│   ├── html.py          # Standalone HTML executive report
+│   ├── pdf.py           # PDF report (optional [pdf] extra)
+│   └── compliance.py    # OWASP / SANS / PCI / CIS mapping
 └── integrations/
     ├── defectdojo.py    # Upload SARIF to DefectDojo
-    └── github.py        # Upload SARIF to GitHub Code Scanning
+    ├── github.py        # GitHub Code Scanning + PR comments
+    ├── gitlab.py        # GitLab MR comments
+    ├── slack.py / teams.py  # Webhook notifications
+    └── jira.py          # Create Jira issues
 ```
 
 ---

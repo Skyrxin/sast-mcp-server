@@ -90,22 +90,9 @@ class TrivyScanner(BaseScanner):
                 "Install it from: https://aquasecurity.github.io/trivy/latest/getting-started/installation/"
             ) from err
 
-    async def scan(
-        self,
-        target_path: str,
-        min_severity: str = "LOW",
-        min_confidence: str = "LOW",
-        modified_files: set[str] | None = None,
-        timeout: int = DEFAULT_TIMEOUT,
-    ) -> list[Finding]:
-        cmd = [
-            "trivy", "fs",
-            "--format", "json",
-            "--scanners", "vuln,secret,misconfig",
-            target_path,
-        ]
+    async def _run_trivy(self, cmd: list[str], timeout: int) -> dict:
+        """Run a Trivy command and return its parsed JSON report."""
         logger.info("Running Trivy: %s", " ".join(cmd))
-
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -119,7 +106,7 @@ class TrivyScanner(BaseScanner):
             proc.kill()
             raise RuntimeError(
                 f"Trivy scan timed out after {timeout}s. "
-                "Try scanning a smaller directory or increasing SAST_MCP_TIMEOUT."
+                "Try a smaller target or increasing SAST_MCP_TIMEOUT."
             ) from err
 
         stderr_text = stderr.decode("utf-8", errors="replace").strip()
@@ -128,13 +115,22 @@ class TrivyScanner(BaseScanner):
             logger.debug("Trivy stderr: %s", stderr_text[:500])
 
         try:
-            report = json.loads(stdout.decode("utf-8"))
+            data = json.loads(stdout.decode("utf-8"))
         except json.JSONDecodeError as err:
             error_detail = stderr_text[:200] or "No output received from Trivy."
             raise RuntimeError(
                 f"Trivy produced invalid JSON output. Details: {error_detail}"
             ) from err
+        return data if isinstance(data, dict) else {}
 
+    def _findings_from_report(
+        self,
+        report: dict,
+        min_severity: str,
+        min_confidence: str,
+        modified_files: set[str] | None,
+    ) -> list[Finding]:
+        """Convert a Trivy JSON report into Finding objects."""
         results: list[Finding] = []
 
         for target_result in report.get("Results", []):
@@ -164,7 +160,46 @@ class TrivyScanner(BaseScanner):
                 if finding is not None:
                     results.append(finding)
 
+        return results
+
+    async def scan(
+        self,
+        target_path: str,
+        min_severity: str = "LOW",
+        min_confidence: str = "LOW",
+        modified_files: set[str] | None = None,
+        timeout: int = DEFAULT_TIMEOUT,
+    ) -> list[Finding]:
+        cmd = [
+            "trivy", "fs",
+            "--format", "json",
+            "--scanners", "vuln,secret,misconfig",
+            target_path,
+        ]
+        report = await self._run_trivy(cmd, timeout)
+        results = self._findings_from_report(
+            report, min_severity, min_confidence, modified_files
+        )
         logger.info("Trivy scan complete: %d findings", len(results))
+        return results
+
+    async def scan_image(
+        self,
+        image_ref: str,
+        min_severity: str = "LOW",
+        min_confidence: str = "LOW",
+        timeout: int = DEFAULT_TIMEOUT,
+    ) -> list[Finding]:
+        """Scan a container image reference for vulnerabilities and secrets."""
+        cmd = [
+            "trivy", "image",
+            "--format", "json",
+            "--scanners", "vuln,secret",
+            image_ref,
+        ]
+        report = await self._run_trivy(cmd, timeout)
+        results = self._findings_from_report(report, min_severity, min_confidence, None)
+        logger.info("Trivy image scan complete: %d findings", len(results))
         return results
 
     def _parse_vulnerability(

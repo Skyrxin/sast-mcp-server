@@ -10,9 +10,12 @@ that read the environment live, so rotating a credential does not require a
 restart and the value never has to be cached in memory longer than a request.
 """
 
+import json
 import logging
 import os
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +26,9 @@ ENV_CACHE_TTL = "SAST_MCP_CACHE_TTL"
 ENV_HTTP_RETRIES = "SAST_MCP_HTTP_RETRIES"
 ENV_HTTP_TIMEOUT = "SAST_MCP_HTTP_TIMEOUT"
 ENV_CACHE_MAX_SCANS = "SAST_MCP_CACHE_MAX_SCANS"
+ENV_MAX_CONCURRENT_SCANS = "SAST_MCP_MAX_CONCURRENT_SCANS"
+ENV_RATE_LIMIT_PER_MIN = "SAST_MCP_RATE_LIMIT_PER_MIN"
+ENV_SCANNER_TIMEOUTS = "SAST_MCP_SCANNER_TIMEOUTS"
 
 ENV_API_KEY = "SAST_MCP_API_KEY"
 ENV_JWT_SECRET = "SAST_MCP_JWT_SECRET"
@@ -34,8 +40,43 @@ DEFAULT_CACHE_TTL = 86400
 DEFAULT_HTTP_RETRIES = 3
 DEFAULT_HTTP_TIMEOUT = 60.0
 DEFAULT_CACHE_MAX_SCANS = 200
+# 0 = unlimited concurrency; otherwise bound simultaneous subprocess scanners.
+DEFAULT_MAX_CONCURRENT_SCANS = 8
+# 0 = rate limiting disabled (the default; stdio never rate-limits).
+DEFAULT_RATE_LIMIT_PER_MIN = 0
 
 _VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+def _scanner_timeouts_env(name: str) -> dict[str, int]:
+    """Parse an optional JSON map of ``{scanner: timeout_seconds}`` from env.
+
+    Invalid JSON or non-positive values are ignored with a warning, so a bad
+    override can never crash startup or shorten a timeout below 1s.
+    """
+    raw = os.environ.get(name)
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        logger.warning("%s=%r is not valid JSON; ignoring", name, raw)
+        return {}
+    if not isinstance(parsed, dict):
+        logger.warning("%s must be a JSON object; ignoring", name)
+        return {}
+    result: dict[str, int] = {}
+    for scanner, value in parsed.items():
+        try:
+            seconds = int(value)
+        except (ValueError, TypeError):
+            logger.warning("%s[%s]=%r is not an integer; skipping", name, scanner, value)
+            continue
+        if seconds < 1:
+            logger.warning("%s[%s]=%d below 1s; skipping", name, scanner, seconds)
+            continue
+        result[str(scanner)] = seconds
+    return result
 
 
 def _int_env(name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
@@ -83,6 +124,9 @@ class Settings:
     http_retries: int
     http_timeout: float
     cache_max_scans: int
+    max_concurrent_scans: int
+    rate_limit_per_min: int
+    scanner_timeouts: Mapping[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -106,6 +150,13 @@ class Settings:
             cache_max_scans=_int_env(
                 ENV_CACHE_MAX_SCANS, DEFAULT_CACHE_MAX_SCANS, minimum=0
             ),
+            max_concurrent_scans=_int_env(
+                ENV_MAX_CONCURRENT_SCANS, DEFAULT_MAX_CONCURRENT_SCANS, minimum=0
+            ),
+            rate_limit_per_min=_int_env(
+                ENV_RATE_LIMIT_PER_MIN, DEFAULT_RATE_LIMIT_PER_MIN, minimum=0
+            ),
+            scanner_timeouts=MappingProxyType(_scanner_timeouts_env(ENV_SCANNER_TIMEOUTS)),
         )
 
     # --- Live secret accessors (read on demand, never cached) ---

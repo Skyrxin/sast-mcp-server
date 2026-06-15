@@ -1,6 +1,6 @@
 [project]
 name = "sast-mcp-server"
-version = "0.7.0"
+version = "0.8.0"
 description = "A standard MCP server for SAST tools (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov, Gitleaks, OSV-Scanner, ZAP) — scan code for security vulnerabilities from any AI agent"
 readme = "README.md"
 license = {text = "MIT"}
@@ -42,8 +42,11 @@ dev = [
 auth = [
     "pyjwt>=2.0.0",
 ]
+pdf = [
+    "reportlab>=4.0",
+]
 all = [
-    "sast-mcp-server[typescript,dev,auth]",
+    "sast-mcp-server[typescript,dev,auth,pdf]",
 ]
 
 [project.scripts]
@@ -77,3 +80,8 @@ testpaths = ["tests"]
 python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
+
+# reportlab (optional [pdf] extra) ships no type stubs.
+[[tool.mypy.overrides]]
+module = "reportlab.*"
+ignore_missing_imports = true

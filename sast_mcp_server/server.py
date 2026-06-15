@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable
 
 from fastmcp import FastMCP
 
-from sast_mcp_server import __version__
+from sast_mcp_server import __version__, metrics
 from sast_mcp_server.aggregator import run_all_scanners
 from sast_mcp_server.auth import (
     SCOPE_CONFIG_WRITE,
@@ -30,7 +30,7 @@ from sast_mcp_server.auth import (
     AuthProvider,
     authorize,
 )
-from sast_mcp_server.cache import ScanCache
+from sast_mcp_server.cache import ScanCache, compute_target_fingerprint
 from sast_mcp_server.config import get_settings
 from sast_mcp_server.enrichment.git_diff import get_modified_files
 from sast_mcp_server.enrichment.ignore_manager import IgnoreManager
@@ -44,11 +44,28 @@ from sast_mcp_server.integrations.gitlab import comment_on_merge_request as _gl_
 from sast_mcp_server.integrations.jira import create_jira_issue as _jira_create
 from sast_mcp_server.integrations.slack import notify_slack as _slack_notify
 from sast_mcp_server.integrations.teams import notify_teams as _teams_notify
-from sast_mcp_server.models import ConfidenceLevel, SeverityLevel
+from sast_mcp_server.models import SEVERITY_ORDER, ConfidenceLevel, SeverityLevel
 from sast_mcp_server.prompts import register_prompts
-from sast_mcp_server.reporting import findings_to_cyclonedx, findings_to_html
+from sast_mcp_server.ratelimit import RateLimiter
+from sast_mcp_server.reporting import (
+    PdfUnavailableError,
+    compliance_to_markdown,
+    findings_to_compliance,
+    findings_to_cyclonedx,
+    findings_to_html,
+    findings_to_pdf,
+    findings_to_spdx,
+    pdf_available,
+    syft_cyclonedx_components,
+)
+from sast_mcp_server.reporting.vex import (
+    SUPPRESSING_DISPOSITIONS,
+    build_vex_statement,
+    findings_to_vex,
+    normalize_disposition,
+)
 from sast_mcp_server.resources import register_resources
-from sast_mcp_server.sarif import findings_to_sarif
+from sast_mcp_server.sarif import findings_to_sarif, parse_sarif
 from sast_mcp_server.scanners.factory import SCANNER_INFO, ScannerFactory
 
 # ---------------------------------------------------------------------------
@@ -90,6 +107,51 @@ mcp = FastMCP(
 register_resources(mcp)
 register_prompts(mcp)
 
+
+# ---------------------------------------------------------------------------
+# Operational HTTP endpoints (health / readiness / metrics)
+# ---------------------------------------------------------------------------
+# Only meaningful for HTTP transports; harmless under stdio (never hit).
+try:
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, PlainTextResponse
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def _health(_request: "Request"):
+        """Liveness probe — always 200 while the process is up."""
+        return JSONResponse({"status": "ok", "version": __version__})
+
+    @mcp.custom_route("/ready", methods=["GET"])
+    async def _ready(_request: "Request"):
+        """Readiness probe — reports which scanners are installed."""
+        installed: list[str] = []
+        for name in ScannerFactory.list_scanners():
+            try:
+                await ScannerFactory.get_scanner(name).check_dependency()
+                installed.append(name)
+            except Exception:
+                pass
+        ready = bool(installed)
+        return JSONResponse(
+            {
+                "status": "ready" if ready else "degraded",
+                "scanners_installed": sorted(installed),
+                "scanners_total": len(ScannerFactory.list_scanners()),
+            },
+            status_code=200 if ready else 503,
+        )
+
+    @mcp.custom_route("/metrics", methods=["GET"])
+    async def _metrics(_request: "Request"):
+        """Prometheus text exposition of in-process metrics."""
+        return PlainTextResponse(
+            metrics.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+except Exception as _route_err:  # pragma: no cover - defensive
+    logger.debug("Could not register operational routes: %s", _route_err)
+
 # Valid enum values for input validation
 _VALID_SEVERITIES = {s.value for s in SeverityLevel}
 _VALID_CONFIDENCES = {c.value for c in ConfidenceLevel}
@@ -100,6 +162,29 @@ _VALID_OUTPUT_FORMATS = {"markdown", "json"}
 # ---------------------------------------------------------------------------
 # Dedicated audit logger — one structured JSON line per tool invocation.
 _audit_logger = logging.getLogger("sast_mcp_server.audit")
+
+# Process-wide rate limiter (no-op unless SAST_MCP_RATE_LIMIT_PER_MIN > 0).
+_rate_limiter = RateLimiter()
+
+
+def _client_id() -> str:
+    """Identify the caller for rate limiting (bearer token, then IP, then local)."""
+    token = _current_token()
+    if token:
+        # Don't store the raw token; a short hash is enough to key a bucket.
+        import hashlib
+
+        return "tok:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    try:
+        from fastmcp.server.dependencies import get_http_headers
+
+        headers = get_http_headers() or {}
+    except Exception:
+        return "local"
+    fwd = headers.get("x-forwarded-for") or headers.get("X-Forwarded-For")
+    if fwd:
+        return "ip:" + fwd.split(",")[0].strip()
+    return "local"
 
 
 def _current_token() -> str | None:
@@ -155,19 +240,36 @@ def audited(required_scope: str) -> Callable:
                 or kwargs.get("repo")
                 or (args[0] if args else "")
             )
+
+            # Rate limit before doing any work (HTTP transports only).
+            if _rate_limiter.enabled and not _rate_limiter.check(_client_id()):
+                _emit_audit(tool, None, required_scope, target, "rate_limited")
+                metrics.inc(
+                    "sast_tool_calls_total",
+                    labels={"tool": tool, "status": "rate_limited"},
+                )
+                return (
+                    "Error: rate limit exceeded. Too many requests; "
+                    "retry in a moment."
+                )
+
             provider = AuthProvider()
             try:
                 ctx = authorize(provider, _current_token(), required_scope)
             except AuthError as err:
                 _emit_audit(tool, None, required_scope, target, "denied", reason=str(err))
+                metrics.inc("sast_tool_calls_total", labels={"tool": tool, "status": "denied"})
                 return f"Error: authentication failed: {err}"
 
             start = time.time()
             result = await func(*args, **kwargs)
-            duration_ms = int((time.time() - start) * 1000)
+            duration_s = time.time() - start
             _emit_audit(
-                tool, ctx.user_id, required_scope, target, "ok", duration_ms=duration_ms
+                tool, ctx.user_id, required_scope, target, "ok",
+                duration_ms=int(duration_s * 1000),
             )
+            metrics.inc("sast_tool_calls_total", labels={"tool": tool, "status": "ok"})
+            metrics.observe("sast_tool_duration_seconds", duration_s, labels={"tool": tool})
             return result
 
         return wrapper
@@ -192,6 +294,36 @@ def _findings_as_json(findings, **meta) -> str:
     return json.dumps(payload, indent=2)
 
 
+def _format_findings_md(findings) -> str:
+    """Render a list of findings as the standard markdown finding blocks."""
+    output: list[str] = []
+    for f in findings:
+        d = f.to_dict()
+        output.append(f"#### [{d['severity']}] {d['title']}")
+        output.append(f"**Scanner:** {d['scanner']}")
+        output.append(f"**File:** {d['file']}:{d['line_start']}-{d['line_end']}")
+        output.append(f"**Confidence:** {d['confidence']}")
+        output.append(f"**Hash:** `{d['finding_hash']}`")
+        if d.get("message"):
+            output.append(f"**Details:** {d['message']}")
+        output.append("\n**Context:**")
+        output.append(
+            "```"
+            + d.get("language", "")
+            + "\n"
+            + d.get("context", "No context available.")
+            + "\n```"
+        )
+        if d.get("data_flow"):
+            output.append("\n**Data Flow:**")
+            for step in d["data_flow"]:
+                output.append(
+                    f"- {step['file']}:{step['line']} - `{step['code_snippet']}`"
+                )
+        output.append("---\n")
+    return "\n".join(output)
+
+
 @mcp.tool()
 @audited(SCOPE_SCAN_READ)
 async def scan_vulnerabilities(
@@ -203,6 +335,7 @@ async def scan_vulnerabilities(
     limit: int = 50,
     offset: int = 0,
     output_format: str = "markdown",
+    use_cache: bool = False,
 ) -> str:
     """Scan a target directory for security vulnerabilities using a SAST tool.
 
@@ -217,6 +350,8 @@ async def scan_vulnerabilities(
         offset: Pagination offset.
         output_format: 'markdown' (human-readable, default) or 'json'
             (machine-readable list of findings for agents / CI).
+        use_cache: If true, reuse the last cached scan when the target's files
+            are unchanged (incremental scan). Ignored when git_diff_only is set.
     """
     # --- Input validation ---
     if not os.path.exists(target_path):
@@ -264,6 +399,37 @@ async def scan_vulnerabilities(
         if not modified_files:
             return "No modified files found in git diff to scan."
 
+    # --- Incremental cache lookup (only for whole-target scans) ---
+    fingerprint = ""
+    cache = ScanCache(target_path)
+    if use_cache and not git_diff_only:
+        fingerprint = compute_target_fingerprint(target_path)
+        fresh = cache.load_fresh(scanner_name, fingerprint)
+        if fresh is not None:
+            findings = fresh.findings
+            ignore_manager = IgnoreManager(target_path)
+            findings = [
+                f for f in findings if not ignore_manager.is_ignored(f.finding_hash)
+            ]
+            total_findings = len(findings)
+            paginated = findings[offset : offset + limit]
+            if output_format == "json":
+                return _findings_as_json(
+                    paginated,
+                    scanner=scanner_name,
+                    total=total_findings,
+                    offset=offset,
+                    returned=len(paginated),
+                    cached=True,
+                )
+            header = (
+                f"### SAST Scan Results ({scanner_name}) — cached "
+                f"(target unchanged)\n"
+                f"Showing {len(paginated)} of {total_findings} findings "
+                f"(Offset: {offset})\n"
+            )
+            return header + _format_findings_md(paginated)
+
     # --- Run scan ---
     try:
         findings = await scanner.scan(
@@ -275,6 +441,10 @@ async def scan_vulnerabilities(
         )
     except RuntimeError as e:
         return f"Scan Failed: {e}"
+
+    # --- Persist for incremental reuse ---
+    if use_cache and not git_diff_only:
+        cache.save_scan(scanner_name, findings, fingerprint=fingerprint)
 
     # --- Filter ignored findings ---
     ignore_manager = IgnoreManager(target_path)
@@ -678,6 +848,7 @@ async def scan_all(
     limit: int = 50,
     offset: int = 0,
     output_format: str = "markdown",
+    use_cache: bool = False,
 ) -> str:
     """Scan with ALL installed scanners in parallel, returning deduplicated results.
 
@@ -695,6 +866,8 @@ async def scan_all(
         offset: Pagination offset.
         output_format: 'markdown' (human-readable, default) or 'json'
             (machine-readable list of findings for agents / CI).
+        use_cache: If true, reuse the last cached scan_all when the target's
+            files are unchanged (incremental scan). Ignored with git_diff_only.
     """
     # --- Input validation ---
     if not os.path.exists(target_path):
@@ -731,6 +904,37 @@ async def scan_all(
         if not modified_files:
             return "No modified files found in git diff to scan."
 
+    # --- Incremental cache lookup ---
+    fingerprint = ""
+    cache = ScanCache(target_path)
+    used_scanners: list[str]
+    skipped_scanners: list[str]
+    if use_cache and not git_diff_only:
+        fingerprint = compute_target_fingerprint(target_path)
+        fresh = cache.load_fresh("scan_all", fingerprint)
+        if fresh is not None:
+            ignore_manager = IgnoreManager(target_path)
+            findings = [
+                f for f in fresh.findings
+                if not ignore_manager.is_ignored(f.finding_hash)
+            ]
+            total_findings = len(findings)
+            paginated = findings[offset : offset + limit]
+            if output_format == "json":
+                return _findings_as_json(
+                    paginated,
+                    total=total_findings,
+                    offset=offset,
+                    returned=len(paginated),
+                    cached=True,
+                )
+            header = (
+                "### Multi-Scanner SAST Results — cached (target unchanged)\n"
+                f"Showing {len(paginated)} of {total_findings} deduplicated "
+                f"findings (Offset: {offset})\n"
+            )
+            return header + _format_findings_md(paginated)
+
     # --- Run all scanners ---
     findings, used_scanners, skipped_scanners = await run_all_scanners(
         target_path,
@@ -748,6 +952,10 @@ async def scan_all(
                 for name, info in SCANNER_INFO.items()
             )
         )
+
+    # --- Persist for incremental reuse ---
+    if use_cache and not git_diff_only:
+        cache.save_scan("scan_all", findings, fingerprint=fingerprint)
 
     # --- Filter ignored findings ---
     ignore_manager = IgnoreManager(target_path)
@@ -814,6 +1022,76 @@ async def scan_all(
         output.append("---\n")
 
     return "\n".join(output)
+
+
+# ---------------------------------------------------------------------------
+# Container image scanning
+# ---------------------------------------------------------------------------
+@mcp.tool()
+@audited(SCOPE_SCAN_READ)
+async def scan_image(
+    image_ref: str,
+    scanner_name: str = "trivy",
+    min_severity: str = "MEDIUM",
+    output_format: str = "markdown",
+) -> str:
+    """Scan a container image for vulnerabilities and secrets.
+
+    Pulls and analyzes a container image reference (e.g. `nginx:1.25`,
+    `ghcr.io/org/app@sha256:...`) with Trivy or Grype, returning the same
+    normalized findings as a source scan.
+
+    Args:
+        image_ref: The image reference to scan.
+        scanner_name: 'trivy' (default) or 'grype'.
+        min_severity: Minimum severity to report (LOW, MEDIUM, HIGH, CRITICAL).
+        output_format: 'markdown' (default) or 'json'.
+    """
+    output_format = output_format.lower().strip()
+    fmt_error = _validate_output_format(output_format)
+    if fmt_error:
+        return fmt_error
+
+    min_severity = min_severity.upper().strip()
+    if min_severity not in _VALID_SEVERITIES:
+        return (
+            f"Error: Invalid min_severity '{min_severity}'. "
+            f"Valid values: {', '.join(sorted(_VALID_SEVERITIES))}"
+        )
+
+    scanner_name = scanner_name.lower().strip()
+    if scanner_name not in {"trivy", "grype"}:
+        return "Error: scanner_name must be 'trivy' or 'grype' for image scans."
+
+    try:
+        scanner = ScannerFactory.get_scanner(scanner_name)
+        await scanner.check_dependency()
+    except (ValueError, RuntimeError) as e:
+        return f"Error: {e}"
+
+    if not hasattr(scanner, "scan_image"):
+        return f"Error: scanner '{scanner_name}' does not support image scanning."
+
+    try:
+        findings = await scanner.scan_image(  # type: ignore[attr-defined]
+            image_ref, min_severity=min_severity, timeout=SCAN_TIMEOUT
+        )
+    except RuntimeError as e:
+        return f"Image scan failed: {e}"
+
+    if output_format == "json":
+        return _findings_as_json(
+            findings, scanner=scanner_name, image=image_ref, total=len(findings)
+        )
+
+    if not findings:
+        return f"✅ No vulnerabilities found in image `{image_ref}` (scanner: {scanner_name})."
+
+    output = [
+        f"### Image Scan Results — `{image_ref}` ({scanner_name})",
+        f"{len(findings)} finding(s)\n",
+    ]
+    return "\n".join(output) + _format_findings_md(findings)
 
 
 # ---------------------------------------------------------------------------
@@ -1203,22 +1481,29 @@ async def export_sbom(
     output_path: str = "",
     min_severity: str = "LOW",
     sca_only: bool = True,
+    format: str = "cyclonedx",
 ) -> str:
-    """Run all scanners and export a CycloneDX 1.5 SBOM / vulnerability report.
+    """Run all scanners and export an SBOM / vulnerability report.
 
-    Produces the supply-chain artifact enterprises expect: a CycloneDX document
-    listing discovered vulnerabilities (and, for dependency findings, the
-    affected components).
+    Produces the supply-chain artifact enterprises expect. In CycloneDX mode, if
+    Syft is installed the component inventory is the *full* dependency list
+    (not just vulnerable packages); otherwise components are derived from
+    findings. SPDX mode emits an SPDX 2.3 document.
 
     Args:
         target_path: The absolute path to scan.
-        output_path: File path to write the CycloneDX JSON (empty = return inline).
+        output_path: File path to write the SBOM (empty = return inline).
         min_severity: Minimum severity to include.
         sca_only: Include only dependency (SCA) findings (default). Set False to
             include every finding as a vulnerability entry.
+        format: 'cyclonedx' (default) or 'spdx'.
     """
     if not os.path.exists(target_path):
         return f"Error: Target path '{target_path}' does not exist."
+
+    fmt = format.lower().strip()
+    if fmt not in {"cyclonedx", "spdx"}:
+        return "Error: format must be 'cyclonedx' or 'spdx'."
 
     min_severity = min_severity.upper().strip()
     if min_severity not in _VALID_SEVERITIES:
@@ -1233,22 +1518,38 @@ async def export_sbom(
     if not used_scanners:
         return "No scanners are installed; cannot generate an SBOM."
 
-    bom = findings_to_cyclonedx(findings, version=__version__, sca_only=sca_only)
-    bom_json = json.dumps(bom, indent=2)
+    if fmt == "spdx":
+        doc = findings_to_spdx(
+            findings,
+            project=os.path.basename(os.path.abspath(target_path)),
+            version=__version__,
+            sca_only=sca_only,
+        )
+        label = "SPDX 2.3 SBOM"
+        summary = f"{len(doc['packages'])} packages"
+    else:
+        extra = await syft_cyclonedx_components(target_path)
+        doc = findings_to_cyclonedx(
+            findings, version=__version__, sca_only=sca_only, extra_components=extra
+        )
+        inventory = " (Syft inventory)" if extra else ""
+        label = f"CycloneDX SBOM{inventory}"
+        summary = (
+            f"{len(doc['vulnerabilities'])} vulnerabilities, "
+            f"{len(doc['components'])} components"
+        )
+
+    doc_json = json.dumps(doc, indent=2)
 
     if output_path:
         try:
             with open(output_path, "w", encoding="utf-8") as fh:
-                fh.write(bom_json)
+                fh.write(doc_json)
         except OSError as e:
             return f"Error writing SBOM file: {e}"
-        return (
-            f"✅ CycloneDX SBOM written to `{output_path}` "
-            f"({len(bom['vulnerabilities'])} vulnerabilities, "
-            f"{len(bom['components'])} components)."
-        )
+        return f"✅ {label} written to `{output_path}` ({summary})."
 
-    return f"### CycloneDX SBOM\n\n```json\n{bom_json}\n```"
+    return f"### {label}\n\n```json\n{doc_json}\n```"
 
 
 @mcp.tool()
@@ -1257,16 +1558,24 @@ async def generate_report(
     target_path: str,
     output_path: str = "",
     min_severity: str = "LOW",
+    format: str = "html",
 ) -> str:
-    """Run all scanners and render a standalone HTML executive security report.
+    """Run all scanners and render an executive security report (HTML or PDF).
 
     Args:
         target_path: The absolute path to scan.
-        output_path: File path to write the HTML report (empty = return inline).
+        output_path: File path to write the report (empty = return inline HTML;
+            required for PDF since it is binary).
         min_severity: Minimum severity to include.
+        format: 'html' (default) or 'pdf'. PDF requires the optional [pdf] extra
+            (`pip install "sast-mcp-server[pdf]"`).
     """
     if not os.path.exists(target_path):
         return f"Error: Target path '{target_path}' does not exist."
+
+    fmt = format.lower().strip()
+    if fmt not in {"html", "pdf"}:
+        return "Error: format must be 'html' or 'pdf'."
 
     min_severity = min_severity.upper().strip()
     if min_severity not in _VALID_SEVERITIES:
@@ -1281,9 +1590,31 @@ async def generate_report(
     if not used_scanners:
         return "No scanners are installed; cannot generate a report."
 
+    project = os.path.basename(os.path.abspath(target_path))
+
+    if fmt == "pdf":
+        if not pdf_available():
+            return (
+                "Error: PDF reports require the optional 'reportlab' dependency. "
+                'Install it with: pip install "sast-mcp-server[pdf]"'
+            )
+        if not output_path:
+            return "Error: output_path is required for PDF reports (binary output)."
+        try:
+            pdf_bytes = findings_to_pdf(
+                findings, project=project, scanners=sorted(used_scanners)
+            )
+            with open(output_path, "wb") as fh:
+                fh.write(pdf_bytes)
+        except (PdfUnavailableError, OSError) as e:
+            return f"Error writing PDF report: {e}"
+        return (
+            f"✅ PDF report written to `{output_path}` "
+            f"({len(findings)} findings from {len(used_scanners)} scanners)."
+        )
+
     report = findings_to_html(
-        findings, project=os.path.basename(os.path.abspath(target_path)),
-        scanners=sorted(used_scanners),
+        findings, project=project, scanners=sorted(used_scanners),
     )
 
     if output_path:
@@ -1298,6 +1629,60 @@ async def generate_report(
         )
 
     return report
+
+
+@mcp.tool()
+@audited(SCOPE_SCAN_READ)
+async def compliance_report(
+    target_path: str,
+    framework: str = "owasp",
+    output_path: str = "",
+    min_severity: str = "LOW",
+) -> str:
+    """Map findings to a compliance framework and report the posture.
+
+    Buckets all findings against OWASP Top 10, SANS CWE Top 25, PCI DSS, or CIS
+    using each finding's CWE / OWASP metadata.
+
+    Args:
+        target_path: The absolute path to scan.
+        framework: 'owasp' (default), 'sans', 'pci', or 'cis'.
+        output_path: Optional path to write the markdown report.
+        min_severity: Minimum severity to include.
+    """
+    if not os.path.exists(target_path):
+        return f"Error: Target path '{target_path}' does not exist."
+
+    framework = framework.lower().strip()
+    if framework not in {"owasp", "sans", "pci", "cis"}:
+        return "Error: framework must be one of: owasp, sans, pci, cis."
+
+    min_severity = min_severity.upper().strip()
+    if min_severity not in _VALID_SEVERITIES:
+        return (
+            f"Error: Invalid min_severity '{min_severity}'. "
+            f"Valid values: {', '.join(sorted(_VALID_SEVERITIES))}"
+        )
+
+    findings, used_scanners, _ = await run_all_scanners(
+        target_path, min_severity=min_severity, timeout=SCAN_TIMEOUT
+    )
+    if not used_scanners:
+        return "No scanners are installed; cannot generate a compliance report."
+
+    project = os.path.basename(os.path.abspath(target_path))
+    report = findings_to_compliance(findings, framework)
+    markdown = compliance_to_markdown(report, project=project)
+
+    if output_path:
+        try:
+            with open(output_path, "w", encoding="utf-8") as fh:
+                fh.write(markdown)
+        except OSError as e:
+            return f"Error writing compliance report: {e}"
+        return f"✅ {framework.upper()} compliance report written to `{output_path}`."
+
+    return markdown
 
 
 # ---------------------------------------------------------------------------
@@ -1537,6 +1922,300 @@ async def apply_patch(
     if success:
         return f"✅ {detail}"
     return f"❌ Patch {'check' if check_only else 'apply'} failed:\n{detail}"
+
+
+# ---------------------------------------------------------------------------
+# Closed-loop remediation & SARIF ingestion (v0.8.0)
+# ---------------------------------------------------------------------------
+async def _scan_path_for_findings(scan_target: str, scanner_name: str):
+    """Scan a path with one scanner (or all) and return findings, or None.
+
+    Returns None when the scan can't be performed (scanner missing), so callers
+    can distinguish "couldn't verify" from "no findings".
+    """
+    if scanner_name in ScannerFactory.list_scanners():
+        scanner = ScannerFactory.get_scanner(scanner_name)
+        try:
+            await scanner.check_dependency()
+        except RuntimeError:
+            return None
+        try:
+            return await scanner.scan(
+                scan_target,
+                min_severity="LOW",
+                min_confidence="LOW",
+                timeout=SCAN_TIMEOUT,
+            )
+        except RuntimeError:
+            return None
+    findings, used, _ = await run_all_scanners(
+        scan_target, min_severity="LOW", min_confidence="LOW", timeout=SCAN_TIMEOUT
+    )
+    return findings if used else None
+
+
+@mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
+async def remediate_and_verify(
+    target_path: str,
+    finding_hash: str,
+    patch: str,
+    scanner_name: str = "",
+    auto_rollback: bool = True,
+) -> str:
+    """Apply a fix and prove it worked: scan → patch → re-scan → confirm gone.
+
+    The closed remediation loop. Recovers the finding by hash, dry-runs the
+    patch, re-scans the affected file before and after applying it, and returns
+    PASS only if the finding's hash disappears **and** no new finding of equal
+    or higher severity is introduced. On failure (and when ``auto_rollback``),
+    the patch is reverted so the working tree is left clean.
+
+    Args:
+        target_path: Root of the scanned project (with a `.sast-mcp-cache`).
+        finding_hash: Hash of the finding to fix (from earlier scan output).
+        patch: The unified diff to apply (e.g. produced via generate_fix_prompt).
+        scanner_name: Scanner to re-scan with. Defaults to the finding's
+            originating scanner, falling back to all scanners.
+        auto_rollback: Revert the patch if verification fails (default True).
+    """
+    if not os.path.isdir(target_path):
+        return f"Error: Target path '{target_path}' is not a valid directory."
+
+    cache = ScanCache(target_path)
+    finding = cache.find_finding_by_hash(finding_hash)
+    if finding is None:
+        return (
+            f"Error: No cached finding with hash `{finding_hash}`. Run a scan "
+            "(e.g. scan_all) first so the finding is cached, then retry."
+        )
+
+    scanner_name = (scanner_name or finding.scanner or "").strip()
+    scan_target = (
+        finding.file
+        if os.path.isabs(finding.file)
+        else os.path.join(target_path, finding.file)
+    )
+    if not os.path.exists(scan_target):
+        scan_target = target_path
+
+    # 1) Dry-run the patch before touching anything.
+    ok, detail = await apply_unified_diff(
+        target_path, patch, check_only=True, timeout=SCAN_TIMEOUT
+    )
+    if not ok:
+        return f"❌ FAIL — patch does not apply cleanly:\n{detail}"
+
+    # 2) Baseline scan of the affected file.
+    before = await _scan_path_for_findings(scan_target, scanner_name)
+    if before is None:
+        return (
+            "❌ FAIL — could not verify: scanner "
+            f"'{scanner_name}' is unavailable to re-scan."
+        )
+    before_hashes = {f.finding_hash for f in before}
+
+    # 3) Apply the patch.
+    ok, detail = await apply_unified_diff(
+        target_path, patch, check_only=False, timeout=SCAN_TIMEOUT
+    )
+    if not ok:
+        return f"❌ FAIL — patch failed to apply:\n{detail}"
+
+    # 4) Re-scan and evaluate.
+    after = await _scan_path_for_findings(scan_target, scanner_name)
+    rolled_back = False
+    if after is None:
+        verdict_lines = ["⚠️ Patch applied but re-scan failed; cannot verify."]
+        fixed = False
+        regressions: list = []
+    else:
+        after_hashes = {f.finding_hash for f in after}
+        fixed = finding_hash not in after_hashes
+        orig_order = SEVERITY_ORDER.get(finding.severity, 0)
+        regressions = [
+            f
+            for f in after
+            if f.finding_hash not in before_hashes
+            and SEVERITY_ORDER.get(f.severity, 0) >= orig_order
+        ]
+        verdict_lines = []
+
+    success = fixed and not regressions and after is not None
+    if not success and auto_rollback:
+        rb_ok, _rb_detail = await apply_unified_diff(
+            target_path, patch, reverse=True, timeout=SCAN_TIMEOUT
+        )
+        rolled_back = rb_ok
+
+    verdict = "✅ PASS" if success else "❌ FAIL"
+    lines = [f"### Remediate & Verify: {verdict}", *verdict_lines]
+    lines.append(f"**Finding:** {finding.title} ({finding.severity.value})")
+    lines.append(f"**File:** {finding.file}")
+    lines.append(f"**Re-scanned with:** {scanner_name or 'all scanners'}")
+    lines.append(f"**Finding cleared:** {'yes' if fixed else 'no'}")
+    if regressions:
+        lines.append(
+            f"**Regressions introduced:** {len(regressions)} "
+            "(new finding(s) of equal/higher severity)"
+        )
+        for r in regressions[:5]:
+            lines.append(f"- [{r.severity.value}] {r.title} — {r.file}:{r.line_start}")
+    if not success and auto_rollback:
+        rb_msg = (
+            "patch reverted, tree clean"
+            if rolled_back
+            else "rollback FAILED — inspect the tree"
+        )
+        lines.append(f"**Rollback:** {rb_msg}")
+    elif success:
+        lines.append("**Patch retained.** Re-run scan_all to confirm the broader tree.")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+@audited(SCOPE_SCAN_WRITE)
+async def import_sarif(
+    target_path: str,
+    sarif_path: str,
+    scanner_name: str = "external",
+    save: bool = True,
+) -> str:
+    """Ingest an external SARIF file into the normalized finding pipeline.
+
+    Lets results from any SARIF-producing tool (Snyk, Veracode, CodeQL, a CI
+    job, etc.) join the same dedup / baseline / dashboard flow as native scans.
+    The findings are re-enriched with AST context and stable hashes on import.
+
+    Args:
+        target_path: Project root the SARIF results belong to (for caching).
+        sarif_path: Path to a SARIF 2.1.0 JSON file.
+        scanner_name: Name to record as the source scanner (default 'external').
+        save: Cache the imported findings so compare_baseline / dashboards see
+            them (default True).
+    """
+    if not os.path.isdir(target_path):
+        return f"Error: Target path '{target_path}' is not a valid directory."
+    if not os.path.isfile(sarif_path):
+        return f"Error: SARIF file '{sarif_path}' does not exist."
+
+    try:
+        with open(sarif_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        return f"Error reading SARIF: {e}"
+
+    try:
+        findings = parse_sarif(data, scanner_name)
+    except Exception as e:  # malformed SARIF
+        return f"Error parsing SARIF: {e}"
+
+    ignore_manager = IgnoreManager(target_path)
+    findings = [f for f in findings if not ignore_manager.is_ignored(f.finding_hash)]
+
+    if save and findings:
+        ScanCache(target_path).save_scan(scanner_name, findings)
+
+    counts: dict[str, int] = {level.value: 0 for level in SeverityLevel}
+    for f in findings:
+        counts[f.severity.value] += 1
+
+    return (
+        f"✅ Imported {len(findings)} finding(s) from "
+        f"`{os.path.basename(sarif_path)}` as scanner `{scanner_name}`.\n"
+        + ", ".join(f"{sev}={counts[sev]}" for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW"])
+        + (
+            f"\nCached — use compare_baseline / dashboards with scanner "
+            f"`{scanner_name}`."
+            if save and findings
+            else ""
+        )
+    )
+
+
+@mcp.tool()
+@audited(SCOPE_CONFIG_WRITE)
+async def triage_finding(
+    target_path: str,
+    finding_hash: str,
+    disposition: str = "",
+    justification: str = "",
+) -> str:
+    """Triage a finding: get an exploitability prompt, or record a VEX decision.
+
+    Two modes:
+      * **No disposition** — returns an LLM-ready prompt to assess whether the
+        finding is exploitable / a false positive in this codebase.
+      * **With a disposition** (`exploitable`, `not_affected`, `false_positive`,
+        `resolved`, `in_triage`) — records a CycloneDX VEX statement. Suppressing
+        dispositions also add the finding to the ignore-list with the rationale.
+
+    Args:
+        target_path: Root of the scanned project (with a `.sast-mcp-cache`).
+        finding_hash: Hash of the finding to triage.
+        disposition: VEX state keyword (empty = return a triage prompt instead).
+        justification: Rationale (CycloneDX justification keyword for
+            not_affected, otherwise free text).
+    """
+    if not os.path.isdir(target_path):
+        return f"Error: Target path '{target_path}' is not a valid directory."
+
+    cache = ScanCache(target_path)
+    finding = cache.find_finding_by_hash(finding_hash)
+    if finding is None:
+        return (
+            f"Error: No cached finding with hash `{finding_hash}`. Run a scan "
+            "first so the finding is cached, then retry."
+        )
+
+    if not disposition.strip():
+        return (
+            "You are a senior application security engineer. Assess whether the "
+            "following finding is genuinely exploitable in this codebase or a "
+            "false positive, and recommend a disposition.\n\n"
+            f"## Finding\n"
+            f"- **Title:** {finding.title}\n"
+            f"- **Severity:** {finding.severity.value}\n"
+            f"- **Confidence:** {finding.confidence.value}\n"
+            f"- **Scanner:** {finding.scanner}\n"
+            f"- **Location:** {finding.file}:{finding.line_start}-{finding.line_end}\n"
+            f"- **CWE:** {finding.cwe or 'n/a'}\n"
+            f"- **Hash:** {finding_hash}\n\n"
+            f"## Description\n{finding.message or '(no scanner message)'}\n\n"
+            f"## Code context\n```{finding.language}\n{finding.context}\n```\n\n"
+            "## Decide\n"
+            "1. Is the vulnerable code reachable with attacker-controlled input?\n"
+            "2. Are there mitigating controls already in place?\n"
+            "3. Recommend one disposition: `exploitable`, `not_affected`, or "
+            "`false_positive`, with a one-line justification.\n"
+            "4. Record it by calling `triage_finding` again with that "
+            "`disposition` and `justification`."
+        )
+
+    state = normalize_disposition(disposition)
+    if state is None:
+        return (
+            f"Error: unknown disposition '{disposition}'. Valid: exploitable, "
+            "not_affected, false_positive, resolved, in_triage."
+        )
+
+    vex_entry = build_vex_statement(finding, disposition, justification)
+    vex_doc = findings_to_vex([vex_entry], __version__)
+
+    suppressed = ""
+    if disposition.lower().strip() in SUPPRESSING_DISPOSITIONS:
+        IgnoreManager(target_path).ignore(
+            finding_hash, reason=f"{disposition}: {justification}".strip(": ")
+        )
+        suppressed = (
+            f"\nFinding added to the ignore-list "
+            f"(`{target_path}/.sast-mcp-ignore.json`); future scans will hide it."
+        )
+
+    return (
+        f"✅ Recorded VEX disposition `{state}` for `{finding.title}`.{suppressed}\n\n"
+        f"### CycloneDX VEX\n```json\n{json.dumps(vex_doc, indent=2)}\n```"
+    )
 
 
 def _parse_args() -> argparse.Namespace:

@@ -6,6 +6,13 @@ functioning as reusable "Standard Operating Procedures" for security scanning.
 
 import logging
 
+from sast_mcp_server.reporting.compliance import (
+    cis_benchmark_categories,
+    owasp_top_10_categories,
+    pci_dss_categories,
+    sans_top_25_categories,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -163,10 +170,10 @@ Follow these steps:
         Supports: owasp-top-10, sans-top-25, pci-dss, cis-benchmark
         """
         standard_mappings = {
-            "owasp-top-10": _owasp_top_10_categories(),
-            "sans-top-25": _sans_top_25_categories(),
-            "pci-dss": _pci_dss_categories(),
-            "cis-benchmark": _cis_benchmark_categories(),
+            "owasp-top-10": owasp_top_10_categories(),
+            "sans-top-25": sans_top_25_categories(),
+            "pci-dss": pci_dss_categories(),
+            "cis-benchmark": cis_benchmark_categories(),
         }
 
         categories = standard_mappings.get(standard, standard_mappings["owasp-top-10"])
@@ -214,59 +221,3 @@ Follow these steps:
 """
 
 
-def _owasp_top_10_categories() -> list[str]:
-    """OWASP Top 10 (2021) categories."""
-    return [
-        "A01: Broken Access Control",
-        "A02: Cryptographic Failures",
-        "A03: Injection",
-        "A04: Insecure Design",
-        "A05: Security Misconfiguration",
-        "A06: Vulnerable and Outdated Components",
-        "A07: Identification and Authentication Failures",
-        "A08: Software and Data Integrity Failures",
-        "A09: Security Logging and Monitoring Failures",
-        "A10: Server-Side Request Forgery (SSRF)",
-    ]
-
-
-def _sans_top_25_categories() -> list[str]:
-    """SANS/CWE Top 25 Most Dangerous Software Weaknesses."""
-    return [
-        "CWE-787: Out-of-bounds Write",
-        "CWE-79: Cross-site Scripting (XSS)",
-        "CWE-89: SQL Injection",
-        "CWE-416: Use After Free",
-        "CWE-78: OS Command Injection",
-        "CWE-20: Improper Input Validation",
-        "CWE-125: Out-of-bounds Read",
-        "CWE-22: Path Traversal",
-        "CWE-352: Cross-Site Request Forgery (CSRF)",
-        "CWE-434: Unrestricted Upload",
-    ]
-
-
-def _pci_dss_categories() -> list[str]:
-    """PCI DSS v4.0 relevant requirements."""
-    return [
-        "Req 6.2: Secure Development — no known vulns in custom code",
-        "Req 6.3: Security Vulnerabilities — identify and manage",
-        "Req 6.4: Public-facing Web Applications — protected from attacks",
-        "Req 6.5: Change Management — secure coding practices",
-        "Req 8.3: Strong Authentication — no hardcoded credentials",
-        "Req 10.2: Audit Logging — security-relevant events logged",
-    ]
-
-
-def _cis_benchmark_categories() -> list[str]:
-    """CIS Benchmark categories for infrastructure."""
-    return [
-        "Identity and Access Management",
-        "Logging and Monitoring",
-        "Networking",
-        "Storage",
-        "Compute/VMs",
-        "Databases",
-        "Kubernetes",
-        "Docker/Container Security",
-    ]

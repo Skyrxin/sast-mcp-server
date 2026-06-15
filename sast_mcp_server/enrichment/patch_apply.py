@@ -22,6 +22,7 @@ async def apply_unified_diff(
     patch_text: str,
     check_only: bool = False,
     timeout: int = DEFAULT_TIMEOUT,
+    reverse: bool = False,
 ) -> tuple[bool, str]:
     """Apply (or validate) a unified diff against files under ``target_path``.
 
@@ -30,6 +31,9 @@ async def apply_unified_diff(
         patch_text: The unified diff to apply.
         check_only: If True, run ``git apply --check`` and do not modify files.
         timeout: Subprocess timeout in seconds.
+        reverse: If True, pass ``-R`` to undo a previously applied patch (used
+            by ``remediate_and_verify`` to roll back when a fix fails to clear
+            the finding).
 
     Returns:
         A ``(success, detail)`` tuple. ``detail`` carries git's stderr on
@@ -50,6 +54,8 @@ async def apply_unified_diff(
         cmd = ["git", "-C", target_path, "apply"]
         if check_only:
             cmd.append("--check")
+        if reverse:
+            cmd.append("-R")
         cmd.append(tmp_path)
 
         logger.info("Running: %s", " ".join(cmd))
@@ -70,7 +76,12 @@ async def apply_unified_diff(
         if proc.returncode != 0:
             return (False, stderr_text or f"git apply failed (exit {proc.returncode}).")
 
-        action = "validated" if check_only else "applied"
+        if check_only:
+            action = "validated"
+        elif reverse:
+            action = "reverted"
+        else:
+            action = "applied"
         return (True, f"Patch {action} successfully.")
     finally:
         if os.path.exists(tmp_path):

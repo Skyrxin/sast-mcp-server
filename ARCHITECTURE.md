@@ -63,11 +63,34 @@ prompt/apply helpers.
 
 ### Outputs
 - `sarif.py` — SARIF 2.1.0 export (with a CWE taxonomy + `taxa`, and
-  cvss/references/remediation in properties) and parsing (CodeQL ingest).
-- `reporting/` — CycloneDX SBOM/VDR (`sbom.py`) and a standalone HTML executive
-  report (`html.py`).
+  cvss/references/remediation in properties) and parsing. `parse_sarif` powers
+  both CodeQL ingest and the generic `import_sarif` tool (any external SARIF
+  joins the dedup/baseline/dashboard pipeline).
+- `reporting/` — CycloneDX SBOM/VDR (`sbom.py`, with an optional Syft-backed full
+  component inventory), SPDX 2.3 (`spdx.py`), CycloneDX VEX statements (`vex.py`,
+  emitted by `triage_finding`), a standalone HTML report (`html.py`), an optional
+  PDF report (`pdf.py`, the `[pdf]` extra), and compliance mapping
+  (`compliance.py`, OWASP/SANS/PCI/CIS — the shared category source for `prompts.py`).
 - `cache.py` — JSON scan cache with named baselines, atomic writes, TTL expiry,
-  and a size cap; powers `compare_baseline` and `evaluate_policy`.
+  a size cap, and target fingerprints (incremental `use_cache` scans); powers
+  `compare_baseline` and `evaluate_policy`.
+
+### Closed-loop remediation
+`remediate_and_verify` ties the pieces together: recover a finding by hash, dry-run
+the patch via `enrichment/patch_apply.apply_unified_diff`, scan the file before/after,
+and confirm the finding's hash is gone with no equal/higher-severity regression —
+reverting the patch (`reverse=True` → `git apply -R`) on failure.
+
+### Observability & reliability
+- `metrics.py` — a dependency-free in-process metrics registry rendered in the
+  Prometheus text format. Instrumented in one place: the `@audited` wrapper records
+  every tool call/duration, and `aggregator` records scan counts/durations/errors.
+- `ratelimit.py` — a per-client token-bucket limiter enforced in `@audited` for HTTP
+  transports (disabled for stdio and when the budget is 0).
+- HTTP ops endpoints registered via `@mcp.custom_route`: `/health` (liveness),
+  `/ready` (scanner availability), `/metrics` (exposition).
+- The aggregator bounds concurrent subprocess scanners with a semaphore
+  (`SAST_MCP_MAX_CONCURRENT_SCANS`) and honors per-scanner timeout overrides.
 
 ### Integrations — `integrations/`
 All outbound HTTP goes through `_http.py` (`post_with_retry`: retries, backoff,
@@ -78,4 +101,13 @@ Slack/Teams (webhooks), Jira (issue creation). Credentials are environment-only.
 `evaluate_policy` runs `scan_all`, applies severity thresholds and an optional
 "no new vs. baseline" rule, and returns an explicit PASS/FAIL verdict — the
 integration point for blocking a pipeline.
+
+## Deliberately out of scope
+
+**Scheduled scans / webhook event streams.** An MCP server is request/response and
+typically short-lived per client session; embedding a long-running scheduler or
+event bus would fight that model. The supported pattern is to drive recurring scans
+from CI/cron, calling `evaluate_policy` and the `notify_*` / `comment_on_pr` tools.
+Also deferred: full RBAC/roles, multi-tenant cache isolation, reachability analysis,
+scanner binary vendoring/checksums, and streaming output for very large scans.
 ```

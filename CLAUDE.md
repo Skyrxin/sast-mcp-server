@@ -5,9 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project Overview
 
 SAST MCP Server — a [FastMCP](https://github.com/jlowin/fastmcp)-based MCP server that exposes
-10 static/dynamic security scanners (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov,
-Gitleaks, OSV-Scanner, OWASP ZAP) as tools for AI agents (Gemini CLI, Claude Desktop, Cursor,
-OpenAI Agents, etc.). Findings are normalized into a typed `Finding` model, enriched with
+11 static/dynamic security scanners (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov,
+Gitleaks, OSV-Scanner, Grype, OWASP ZAP) as tools for AI agents (Gemini CLI, Claude Desktop,
+Cursor, OpenAI Agents, etc.). Findings are normalized into a typed `Finding` model, enriched with
 AST-aware code context, deduplicated across scanners, and can be exported as SARIF 2.1.0 for
 CI/CD.
 
