@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.skyrxin/sast-mcp-server -->
+
 # SAST MCP Server
 
 [![PyPI version](https://img.shields.io/pypi/v/sast-mcp-server)](https://pypi.org/project/sast-mcp-server/)
