@@ -1,4 +1,4 @@
-<!-- mcp-name: io.github.skyrxin/sast-mcp-server -->
+<!-- mcp-name: io.github.Skyrxin/sast-mcp-server -->
 
 # SAST MCP Server
 

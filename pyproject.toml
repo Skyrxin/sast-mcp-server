@@ -1,6 +1,6 @@
 [project]
 name = "sast-mcp-server"
-version = "0.8.0"
+version = "0.8.1"
 description = "A standard MCP server for SAST/DAST tools (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov, Gitleaks, OSV-Scanner, Grype, OWASP ZAP) — scan code for security vulnerabilities from any AI agent"
 readme = "README.md"
 license = {text = "MIT"}

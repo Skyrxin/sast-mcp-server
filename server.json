@@ -1,9 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.skyrxin/sast-mcp-server",
+  "name": "io.github.Skyrxin/sast-mcp-server",
   "title": "SAST MCP Server",
   "description": "11-scanner SAST/DAST MCP server with closed-loop remediation, SBOM/SARIF, and CI integrations",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "websiteUrl": "https://github.com/Skyrxin/sast-mcp-server#readme",
   "repository": {
     "url": "https://github.com/Skyrxin/sast-mcp-server",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "sast-mcp-server",
-      "version": "0.8.0",
+      "version": "0.8.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

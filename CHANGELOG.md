@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.1] - 2026-06-17
+### Fixed
+- Corrected the `mcp-name` ownership marker and `server.json` namespace to the
+  exact GitHub username case (`io.github.Skyrxin/...`) so publishing to the
+  official MCP Registry passes PyPI ownership validation.
+
 ## [0.8.0] - 2026-06-15
 ### Added
 - **Closed-loop remediation** — `remediate_and_verify` applies an agent-generated
