@@ -9,6 +9,7 @@ Optional JWT / API key authentication for remote deployments.
 """
 
 import argparse
+import asyncio
 import functools
 import json
 import logging
@@ -109,6 +110,49 @@ register_prompts(mcp)
 
 
 # ---------------------------------------------------------------------------
+# Scanner readiness (cached)
+# ---------------------------------------------------------------------------
+# Probing a scanner's check_dependency() spawns a subprocess (e.g. `bandit
+# --version`). Doing that for all 11 scanners on every /ready poll is far too
+# expensive — under load it serializes behind subprocess spawns and tanks
+# latency. Scanner availability is effectively static for a process's lifetime,
+# so cache the probe result for a short TTL.
+_READINESS_TTL = 15.0
+_readiness_cache: tuple[float, list[str]] | None = None
+_readiness_lock = asyncio.Lock()
+
+
+async def _probe_installed_scanners() -> list[str]:
+    """Probe every scanner's ``check_dependency()``; return installed names."""
+    installed: list[str] = []
+    for name in ScannerFactory.list_scanners():
+        try:
+            await ScannerFactory.get_scanner(name).check_dependency()
+            installed.append(name)
+        except Exception:
+            pass
+    return sorted(installed)
+
+
+async def _installed_scanners(use_cache: bool = True, ttl: float = _READINESS_TTL) -> list[str]:
+    """Installed-scanner names, cached for ``ttl`` seconds to keep /ready cheap."""
+    global _readiness_cache
+    if use_cache and _readiness_cache is not None:
+        ts, names = _readiness_cache
+        if (time.monotonic() - ts) < ttl:
+            return names
+    async with _readiness_lock:
+        # Re-check after acquiring the lock — another caller may have refreshed.
+        if use_cache and _readiness_cache is not None:
+            ts, names = _readiness_cache
+            if (time.monotonic() - ts) < ttl:
+                return names
+        names = await _probe_installed_scanners()
+        _readiness_cache = (time.monotonic(), names)
+        return names
+
+
+# ---------------------------------------------------------------------------
 # Operational HTTP endpoints (health / readiness / metrics)
 # ---------------------------------------------------------------------------
 # Only meaningful for HTTP transports; harmless under stdio (never hit).
@@ -123,19 +167,13 @@ try:
 
     @mcp.custom_route("/ready", methods=["GET"])
     async def _ready(_request: "Request"):
-        """Readiness probe — reports which scanners are installed."""
-        installed: list[str] = []
-        for name in ScannerFactory.list_scanners():
-            try:
-                await ScannerFactory.get_scanner(name).check_dependency()
-                installed.append(name)
-            except Exception:
-                pass
+        """Readiness probe — reports which scanners are installed (cached)."""
+        installed = await _installed_scanners()
         ready = bool(installed)
         return JSONResponse(
             {
                 "status": "ready" if ready else "degraded",
-                "scanners_installed": sorted(installed),
+                "scanners_installed": installed,
                 "scanners_total": len(ScannerFactory.list_scanners()),
             },
             status_code=200 if ready else 503,
@@ -1218,6 +1256,7 @@ async def compare_baseline(
 
     min_severity = min_severity.upper().strip()
     min_confidence = min_confidence.upper().strip()
+    scanner_name = scanner_name.strip()
 
     if min_severity not in _VALID_SEVERITIES:
         return (
@@ -1236,26 +1275,38 @@ async def compare_baseline(
             f"tag=\"{tag}\", scanner_name=\"{scanner_name}\")`"
         )
 
-    # Run current scan
-    try:
-        scanner = ScannerFactory.get_scanner(scanner_name)
-    except ValueError as e:
-        return f"Error: {e}"
-
-    try:
-        await scanner.check_dependency()
-    except RuntimeError as e:
-        return f"Dependency Check Failed: {e}"
-
-    try:
-        current_findings = await scanner.scan(
+    # Run current scan. 'scan_all' diffs against an aggregated baseline (the
+    # form save_baseline / evaluate_policy(fail_on_new=True) use); any other
+    # value runs that single scanner.
+    if scanner_name == "scan_all":
+        current_findings, used_scanners, _ = await run_all_scanners(
             target_path,
             min_severity=min_severity,
             min_confidence=min_confidence,
             timeout=SCAN_TIMEOUT,
         )
-    except RuntimeError as e:
-        return f"Scan Failed: {e}"
+        if not used_scanners:
+            return "No scanners are installed; cannot compare against the baseline."
+    else:
+        try:
+            scanner = ScannerFactory.get_scanner(scanner_name)
+        except ValueError as e:
+            return f"Error: {e}"
+
+        try:
+            await scanner.check_dependency()
+        except RuntimeError as e:
+            return f"Dependency Check Failed: {e}"
+
+        try:
+            current_findings = await scanner.scan(
+                target_path,
+                min_severity=min_severity,
+                min_confidence=min_confidence,
+                timeout=SCAN_TIMEOUT,
+            )
+        except RuntimeError as e:
+            return f"Scan Failed: {e}"
 
     # Compare
     diff = cache.compare(baseline, current_findings)
@@ -2280,6 +2331,41 @@ def _validate_auth() -> AuthProvider:
     return auth
 
 
+async def _check_scanner_availability() -> tuple[list[str], list[str]]:
+    """Return (available, missing) scanner names by probing check_dependency()."""
+    available = await _probe_installed_scanners()
+    available_set = set(available)
+    missing = sorted(n for n in ScannerFactory.list_scanners() if n not in available_set)
+    return available, missing
+
+
+def _log_scanner_availability() -> None:
+    """Log a one-line summary of which scanners are usable in this environment.
+
+    Goes to stderr (via the configured logger) so the stdio transport stays clean.
+    Helps users immediately see how much of the toolset they actually have.
+    """
+    try:
+        available, missing = asyncio.run(_check_scanner_availability())
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Scanner availability probe failed: %s", exc)
+        return
+    total = len(available) + len(missing)
+    logger.info(
+        "Scanners available: %d/%d (%s)%s",
+        len(available),
+        total,
+        ", ".join(available) if available else "none",
+        f" | missing: {', '.join(missing)}" if missing else "",
+    )
+    if not available:
+        logger.warning(
+            "No scanners are installed — scan tools will return errors. "
+            "Use the full Docker image (ghcr.io/skyrxin/sast-mcp-server:full) "
+            'or install the pip extra: pip install "sast-mcp-server[scanners]".'
+        )
+
+
 def main():
     """Entry point for the MCP server.
 
@@ -2303,6 +2389,7 @@ def main():
         __version__,
         args.transport,
     )
+    _log_scanner_availability()
 
     if args.transport == "streamable-http":
         if not auth.auth_enabled:

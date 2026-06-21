@@ -10,11 +10,13 @@ from sast_mcp_server.integrations import IntegrationError
 from sast_mcp_server.models import ConfidenceLevel, Finding, SeverityLevel
 from sast_mcp_server.server import (
     apply_patch,
+    compare_baseline,
     export_sarif,
     generate_fix_prompt,
     ignore_vulnerability,
     list_ignored_vulnerabilities,
     list_scanners,
+    save_baseline,
     scan_all,
     scan_vulnerabilities,
     unignore_vulnerability,
@@ -394,6 +396,88 @@ class TestScanAll:
         """Test scan_all with invalid severity."""
         result = await scan_all(target_path=".", min_severity="EXTREME")
         assert "Invalid min_severity" in result
+
+
+# --------------------------------------------------------------------------
+# Baseline round-trip ("scan_all" aggregated baseline)
+# --------------------------------------------------------------------------
+class TestScanAllBaseline:
+    @pytest.mark.asyncio
+    async def test_compare_baseline_supports_scan_all(self):
+        """save_baseline(scan_all) must be diffable by compare_baseline(scan_all).
+
+        Regression: compare_baseline used to reject scanner_name='scan_all'
+        even though save_baseline / evaluate_policy(fail_on_new=True) accept it,
+        leaving an aggregated baseline impossible to compare against.
+        """
+        findings = [
+            Finding(
+                scanner="bandit",
+                title="Agg_Issue",
+                message="aggregated",
+                file="test.py",
+                line_start=1,
+                line_end=1,
+                severity=SeverityLevel.HIGH,
+                confidence=ConfidenceLevel.HIGH,
+                context="code",
+                finding_hash="agg_hash",
+                language="python",
+            ),
+        ]
+
+        with tempfile.TemporaryDirectory() as target, patch(
+            "sast_mcp_server.server.run_all_scanners",
+            return_value=(findings, ["bandit", "semgrep"], []),
+        ):
+            saved = await save_baseline(
+                target_path=target, tag="t", scanner_name="scan_all"
+            )
+            assert "Baseline saved" in saved
+
+            # Same findings -> no drift, but a real comparison report.
+            result = await compare_baseline(
+                target_path=target, tag="t", scanner_name="scan_all"
+            )
+
+        assert "not supported" not in result
+        assert "Baseline Comparison Report" in result
+        assert "No changes since baseline" in result
+
+    @pytest.mark.asyncio
+    async def test_compare_baseline_scan_all_no_scanners(self):
+        """compare_baseline(scan_all) reports cleanly when nothing is installed."""
+        findings = [
+            Finding(
+                scanner="bandit",
+                title="Agg_Issue",
+                message="aggregated",
+                file="test.py",
+                line_start=1,
+                line_end=1,
+                severity=SeverityLevel.HIGH,
+                confidence=ConfidenceLevel.HIGH,
+                context="code",
+                finding_hash="agg_hash",
+                language="python",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as target:
+            with patch(
+                "sast_mcp_server.server.run_all_scanners",
+                return_value=(findings, ["bandit"], []),
+            ):
+                await save_baseline(
+                    target_path=target, tag="t", scanner_name="scan_all"
+                )
+            with patch(
+                "sast_mcp_server.server.run_all_scanners",
+                return_value=([], [], ["bandit", "semgrep"]),
+            ):
+                result = await compare_baseline(
+                    target_path=target, tag="t", scanner_name="scan_all"
+                )
+        assert "No scanners are installed" in result
 
 
 # --------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 [project]
 name = "sast-mcp-server"
-version = "0.8.1"
+version = "0.8.2"
 description = "A standard MCP server for SAST/DAST tools (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov, Gitleaks, OSV-Scanner, Grype, OWASP ZAP) — scan code for security vulnerabilities from any AI agent"
 readme = "README.md"
 license = {text = "MIT"}
@@ -45,8 +45,17 @@ auth = [
 pdf = [
     "reportlab>=4.0",
 ]
+# pip-installable scanners — one command to get a working multi-scanner setup.
+# The binary scanners (trivy, grype, gitleaks, osv-scanner) and CodeQL/ZAP are
+# not pip packages; use the full Docker image or install them per their docs.
+scanners = [
+    "bandit>=1.7",
+    "njsscan>=0.3",
+    "semgrep>=1.0",
+    "checkov>=3.0",
+]
 all = [
-    "sast-mcp-server[typescript,dev,auth,pdf]",
+    "sast-mcp-server[typescript,dev,auth,pdf,scanners]",
 ]
 
 [project.scripts]

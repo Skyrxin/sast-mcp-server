@@ -25,8 +25,17 @@ env/
 # Testing
 .pytest_cache/
 .coverage
+coverage.xml
 htmlcov/
 .mypy_cache/
+.ruff_cache/
+
+# Secrets (integrations read credentials from env vars only)
+.env
+.env.*
+
+# Generated self-scan output (the committed snapshot lives in examples/self-scan/)
+/self-scan/
 
 # OS
 .DS_Store
@@ -34,10 +43,10 @@ Thumbs.db
 
 # Project-specific
 .sast-mcp-ignore.json
-/scripts/
+.sast-mcp-cache/
 
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
-.mypy_cache/
+# crAPI engagement demo / PoC — published separately (wiki/blog), not in-repo.
+# scripts/loadtest.py and scripts/self_scan.py are kept (CI depends on them).
+/poc/
+/examples/engagement/
+/scripts/poc_report.py

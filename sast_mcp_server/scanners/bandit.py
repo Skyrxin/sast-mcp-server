@@ -49,7 +49,10 @@ class BanditScanner(BaseScanner):
         modified_files: set[str] | None = None,
         timeout: int = DEFAULT_TIMEOUT,
     ) -> list[Finding]:
-        cmd = [sys.executable, "-m", "bandit", "-r", target_path, "-f", "json"]
+        # -q suppresses bandit's progress/metric log lines, which on some
+        # platforms (e.g. Linux) are emitted to stdout and would otherwise
+        # corrupt the JSON document we parse below.
+        cmd = [sys.executable, "-m", "bandit", "-r", target_path, "-f", "json", "-q"]
         logger.info("Running Bandit: %s", " ".join(cmd))
 
         try:

@@ -3,7 +3,7 @@
   "name": "io.github.Skyrxin/sast-mcp-server",
   "title": "SAST MCP Server",
   "description": "11-scanner SAST/DAST MCP server with closed-loop remediation, SBOM/SARIF, and CI integrations",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "websiteUrl": "https://github.com/Skyrxin/sast-mcp-server#readme",
   "repository": {
     "url": "https://github.com/Skyrxin/sast-mcp-server",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "sast-mcp-server",
-      "version": "0.8.1",
+      "version": "0.8.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

@@ -3,9 +3,11 @@
 # SAST MCP Server
 
 [![PyPI version](https://img.shields.io/pypi/v/sast-mcp-server)](https://pypi.org/project/sast-mcp-server/)
+[![sast-mcp-server MCP server](https://glama.ai/mcp/servers/Skyrxin/sast-mcp-server/badges/score.svg)](https://glama.ai/mcp/servers/Skyrxin/sast-mcp-server)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/Skyrxin/sast-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/Skyrxin/sast-mcp-server/actions)
+[![codecov](https://codecov.io/gh/Skyrxin/sast-mcp-server/branch/main/graph/badge.svg)](https://codecov.io/gh/Skyrxin/sast-mcp-server)
 
 **Static Application Security Testing (SAST) for AI agents.** A production-ready [MCP](https://modelcontextprotocol.io/) server that gives any AI agent the ability to scan code for security vulnerabilities.
 
@@ -55,41 +57,72 @@ Works with **any MCP-compatible agent**: Gemini CLI, Claude Desktop, OpenAI Agen
 
 ## Quick Start
 
-### Install
+The server is only as useful as the scanners installed alongside it. Pick the
+install path that matches how much of the toolset you want out of the box.
+
+### Option 1 — Full container (recommended: 9 scanners, zero setup)
 
 ```bash
-pip install sast-mcp-server
+docker pull ghcr.io/skyrxin/sast-mcp-server:full
 ```
 
-Or run directly without installing:
-```bash
-uvx sast-mcp-server
-```
-
-### Install at least one scanner
+Bundles **bandit, njsscan, bearer, semgrep, trivy, checkov, gitleaks,
+osv-scanner, and grype** so `scan_all` works immediately. Or bring up an HTTP
+server with one command:
 
 ```bash
-# Python projects
-pip install bandit
-
-# JavaScript/Node.js projects
-pip install njsscan
-
-# Multi-language (recommended)
-pip install semgrep
-
-# IaC, secrets, and dependency CVEs (recommended)
-# See: https://aquasecurity.github.io/trivy/latest/getting-started/installation/
-
-# IaC policy scanning
-pip install checkov
-
-# Deep semantic analysis
-# See: https://github.com/github/codeql-cli-binaries/releases
-
-# Data-flow analysis
-# See: https://docs.bearer.com/installation/
+docker compose up          # serves http://localhost:8080/mcp + /health /ready /metrics
 ```
+
+### Option 2 — pip extra (4 pip-installable scanners)
+
+```bash
+pip install "sast-mcp-server[scanners]"   # adds bandit, njsscan, semgrep, checkov
+```
+
+### Option 3 — minimal / custom
+
+```bash
+pip install sast-mcp-server               # server only — bring your own scanners
+uvx sast-mcp-server                        # run without installing
+```
+
+Then install whichever scanners you need (binary scanners aren't pip packages):
+
+```bash
+pip install bandit njsscan semgrep checkov     # pip-installable
+# trivy:        https://aquasecurity.github.io/trivy/latest/getting-started/installation/
+# grype:        https://github.com/anchore/grype#installation
+# gitleaks:     https://github.com/gitleaks/gitleaks#installing
+# osv-scanner:  https://google.github.io/osv-scanner/installation/
+# bearer:       https://docs.bearer.com/installation/
+# codeql:       https://github.com/github/codeql-cli-binaries/releases
+```
+
+### What ships where
+
+| Scanner | `:full` image | `[scanners]` extra | Notes |
+|---------|:---:|:---:|-------|
+| Bandit | ✅ | ✅ | pip |
+| njsscan | ✅ | ✅ | pip |
+| Semgrep | ✅ | ✅ | pip |
+| Checkov | ✅ | ✅ | pip |
+| Bearer | ✅ | — | install script |
+| Trivy | ✅ | — | binary |
+| Gitleaks | ✅ | — | binary |
+| OSV-Scanner | ✅ | — | binary |
+| Grype | ✅ | — | binary |
+| CodeQL | — | — | multi-GB bundle — mount at runtime |
+| OWASP ZAP | — | — | runs via Docker on the host (`run_active_scan`) |
+
+> At startup the server logs how many scanners it can actually see (e.g.
+> `Scanners available: 9/11 (...)`), and the `list_scanners` tool / `/ready`
+> endpoint report the same — so it's always obvious what you have.
+
+
+
+
+[![sast-mcp-server MCP server](https://glama.ai/mcp/servers/Skyrxin/sast-mcp-server/badges/card.svg)](https://glama.ai/mcp/servers/Skyrxin/sast-mcp-server)
 
 ---
 
@@ -486,21 +519,48 @@ Push SARIF results to external platforms and remediate findings with agent-writt
 
 ### Docker
 
+Pre-built images are published to GHCR on every release:
+
 ```bash
-# Minimal image (bandit, njsscan, bearer)
-docker build -t sast-mcp-server .
+docker pull ghcr.io/skyrxin/sast-mcp-server:full       # 9 scanners (recommended)
+docker pull ghcr.io/skyrxin/sast-mcp-server:minimal    # bandit, njsscan, bearer
 
-# Full image — bundles all CLI scanners (semgrep, trivy, checkov, gitleaks,
-# osv-scanner, …) so scan_all works out of the box
-docker build -f Dockerfile.full -t sast-mcp-server:full .
-
+# Run as an HTTP server
 docker run -p 8080:8080 -e SAST_MCP_JWT_SECRET=your-secret \
-  sast-mcp-server:full --transport streamable-http
+  ghcr.io/skyrxin/sast-mcp-server:full --transport streamable-http
+
+# …or use the bundled compose file (exposes /health /ready /metrics too)
+docker compose up
+```
+
+Prefer to build locally?
+
+```bash
+docker build -t sast-mcp-server .                       # minimal
+docker build -f Dockerfile.full -t sast-mcp-server:full .   # full
 ```
 
 > CodeQL and OWASP ZAP are not bundled in the image — CodeQL ships a multi-GB
 > bundle (mount at runtime) and ZAP's `run_active_scan` orchestrates Docker on
 > the host.
+
+---
+
+## Reliability
+
+"Production-ready" isn't a slogan here — it's measured in CI on every push:
+
+- **226 tests**, **74% line coverage** ([Codecov](https://codecov.io/gh/Skyrxin/sast-mcp-server)), green across **Python 3.10–3.13**, with **mypy** type-checking enforced.
+- **Self-scan, every build.** The server runs its own scanners against its own code in CI; the SARIF + summary are published as the `self-scan-report` artifact. A snapshot lives in [`examples/self-scan/`](examples/self-scan/SUMMARY.md).
+- **Load-tested HTTP transport.** [`scripts/loadtest.py`](scripts/loadtest.py) runs in CI against the Streamable HTTP server: a local run sustains **~210 req/s at p95 ≈ 290 ms with zero failures** across `/health`, `/ready`, `/metrics` under 30 concurrent workers.
+- **Ops endpoints** — `/health` (liveness), `/ready` (cached scanner inventory, 503 when none installed), `/metrics` (Prometheus text).
+- **Bounded under load** — a configurable concurrency cap (`SAST_MCP_MAX_CONCURRENT_SCANS`) around subprocess scanners, per-client token-bucket rate limiting (`SAST_MCP_RATE_LIMIT_PER_MIN`) for HTTP transports, per-scanner timeouts, and an optional incremental-scan cache.
+
+Run the load test yourself:
+
+```bash
+python scripts/loadtest.py --requests 2000 --concurrency 50
+```
 
 ---
 

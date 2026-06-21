@@ -32,10 +32,19 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
-      - run: pytest tests/ -v --tb=short --cov=sast_mcp_server --cov-report=term-missing --cov-fail-under=70
+      - run: pytest tests/ -v --tb=short --cov=sast_mcp_server --cov-report=term-missing --cov-report=xml --cov-fail-under=70
+      - name: Upload coverage to Codecov
+        if: matrix.python-version == '3.12'
+        uses: codecov/codecov-action@v5
+        with:
+          files: ./coverage.xml
+          flags: unittests
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
   dogfood:
-    # Run the server's own scanners against this repository.
+    # Run the server's own scanners against this repository and publish the
+    # SARIF + Markdown report as build artifacts (real "scanned a repo" proof).
     needs: [lint]
     runs-on: ubuntu-latest
     steps:
@@ -43,14 +52,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]" bandit semgrep
+      - run: pip install -e ".[scanners]"
       - name: Self-scan (non-blocking report)
-        run: |
-          python - <<'PY'
-          import asyncio
-          from sast_mcp_server.server import scan_all
-          print(asyncio.run(scan_all(target_path="sast_mcp_server", min_severity="HIGH")))
-          PY
+        run: python scripts/self_scan.py --target sast_mcp_server --out-dir self-scan
+      - name: Show summary
+        run: cat self-scan/SUMMARY.md
+      - name: Upload self-scan report
+        uses: actions/upload-artifact@v4
+        with:
+          name: self-scan-report
+          path: self-scan/
+
+  loadtest:
+    # Smoke-test the Streamable HTTP transport + ops endpoints under concurrency.
+    needs: [lint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[scanners]"
+      - name: HTTP transport load smoke test
+        # Generous p95 threshold — shared CI runners are slow; we mainly assert
+        # zero failures and that the server stays up under concurrent load.
+        run: python scripts/loadtest.py --port 8765 --requests 500 --concurrency 25 --max-p95-ms 3000
 
   publish:
     needs: [lint, test]
