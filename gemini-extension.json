@@ -1,6 +1,6 @@
 {
   "name": "sast-mcp-server",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "SAST/DAST vulnerability scanner for AI agents — 11 scanners (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov, Gitleaks, OSV-Scanner, Grype, OWASP ZAP) with closed-loop remediation, SARIF/SBOM/VEX export, baselines, and CI integrations",
   "mcpServers": {
     "sast": {

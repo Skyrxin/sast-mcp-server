@@ -1,5 +1,5 @@
 name: sast-mcp-server
-version: 0.8.2
+version: 0.8.3
 description: >
   Production-grade SAST/DAST vulnerability scanner MCP server — 11 scanners
   (Bandit, njsscan, Bearer, Semgrep, Trivy, CodeQL, Checkov, Gitleaks,

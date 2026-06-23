@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-06-23
+### Fixed
+- **`Dockerfile.full` failed to build** — `TRIVY_VERSION` was pinned to `0.55.0`,
+  a release tag that doesn't exist for aquasecurity/trivy, so the install
+  script 404'd and the full (9-scanner) image build failed in CI on every
+  v0.8.2 run. Bumped to `0.71.2`.
+
 ## [0.8.2] - 2026-06-21
 ### Added
 - **Published container images** — GHCR workflow builds and pushes both the
