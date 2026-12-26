@@ -18,7 +18,7 @@ async def get_modified_files(target_path: str) -> set[str]:
         Set of relative file paths that have been modified.
         Returns empty set if git is not available or the path is not a git repo.
     """
-    cmd = ["git", "-C", target_path, "diff", "--name-only", "HEAD"]
+    cmd = ["git", "-C", target_path, "diff", "--name-only", "main...HEAD"]
 
     try:
         proc = await asyncio.create_subprocess_exec(
