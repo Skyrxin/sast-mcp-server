@@ -84,11 +84,11 @@ class BearerScanner(BaseScanner):
 
         results: list[Finding] = []
 
-        SEVERITY_KEYS = ("critical", "high", "medium", "low", "warning")
+        severity_keys = ("critical", "high", "medium", "low", "warning")
 
         findings_list = []
-        if any(k in report for k in SEVERITY_KEYS):
-            for sev in SEVERITY_KEYS:
+        if any(k in report for k in severity_keys):
+            for sev in severity_keys:
                 for f in report.get(sev) or []:
                     findings_list.append({**f, "severity": sev, "_key_severity": True})
         else:  # older/flat shape, if you still want to support it
