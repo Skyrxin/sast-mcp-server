@@ -51,7 +51,7 @@ class BearerScanner(BaseScanner):
         modified_files: set[str] | None = None,
         timeout: int = DEFAULT_TIMEOUT,
     ) -> list[Finding]:
-        cmd = ["bearer", "scan", target_path, "--format", "json", "--quiet"]
+        cmd = ["bearer", "scan", target_path, "--diff", "--format", "json", "--quiet"]
         logger.info("Running Bearer: %s", " ".join(cmd))
 
         try:
@@ -84,8 +84,15 @@ class BearerScanner(BaseScanner):
 
         results: list[Finding] = []
 
-        # Bearer may report findings under different keys depending on version
-        findings_list = report.get("findings", report.get("vulnerabilities", []))
+        SEVERITY_KEYS = ("critical", "high", "medium", "low", "warning")
+
+        findings_list = []
+        if any(k in report for k in SEVERITY_KEYS):
+            for sev in SEVERITY_KEYS:
+                for f in report.get(sev) or []:
+                    findings_list.append({**f, "severity": sev, "_key_severity": True})
+        else:  # older/flat shape, if you still want to support it
+            findings_list = report.get("findings", report.get("vulnerabilities", []))
 
         for result in findings_list:
             severity = result.get("severity", "LOW").upper()
